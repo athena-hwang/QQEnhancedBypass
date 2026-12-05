@@ -1,0 +1,13 @@
+// Add a diagnostic task at execution time without modifying upstream files.
+gradle.projectsEvaluated {
+    def app = gradle.rootProject.project(':app')
+    app.tasks.register('validateDependencyResolution') {
+        doLast {
+            ['debugCompileClasspath', 'debugRuntimeClasspath'].each { name ->
+                app.configurations.getByName(name).resolvedConfiguration.resolvedArtifacts.each { artifact ->
+                    println("RESOLVED ${name}: ${artifact.moduleVersion.id} ${artifact.file.name}")
+                }
+            }
+        }
+    }
+}
