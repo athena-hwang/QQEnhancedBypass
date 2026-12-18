@@ -1,3 +1,14 @@
+
+## MuMu 真机验证 (2026-12-18 晚)
+
+- ✅ MuMu Player 12(Android 15, x86_64+houdini)全流程真机测试:
+  KernelSU 官方 root 路径 + LSPosed 2.2.2 + ZygiskNext 1.5.3,CI 构建产物安装
+- ✅ 模块全功能:Java 静态 hooks / native hooks(libc/fekit/turingxq/QSec/turingmfa,
+  ByteHook)/ DexKit 动态层扫描完成 / Final Protection Level: Full (80%)
+- ✅ QQ 9.5.0 登录上线、消息列表正常、30+ 分钟无崩溃(x86_64 ABI 修复生效,
+  `loadLibrary(dexkit) OK`,不再走 houdini 翻译崩溃路径)
+- 📄 新增 docs/DEVICE_VERIFICATION.md:复现步骤、验证结果表、5 个设备侧坑
+  (oat/vdex 权限、lspd 卸载重装缓存、Splash 等待用户交互、ICMP、toybox grep 段错误)
 # QQ Enhanced Bypass - 更新日志
 
 ## v3.0.0 (2026-12-18)
