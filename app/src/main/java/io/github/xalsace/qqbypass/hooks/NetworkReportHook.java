@@ -37,6 +37,10 @@ public class NetworkReportHook {
     }
 
     private static void hookChannelProxyExt() {
+        // Verified against QQ 9.5.0 (build 44475): sendMessage/sendMessageInner are
+        // declared on ChannelProxyExt. "send" is absent there and on superclass
+        // ChannelProxy in 9.5.0 - kept for cross-version compatibility; the hook
+        // simply no-ops when the method is not declared.
         String[] methodNames = {"sendMessage", "sendMessageInner", "send"};
 
         for (String methodName : methodNames) {
@@ -111,6 +115,9 @@ public class NetworkReportHook {
     }
 
     private static void hookTuringFD() {
+        // Verified against QQ 9.5.0 (build 44475): Pomegranate.a and oqKCa.a are
+        // present. Blueberry is constructor-only in 9.5.0 - kept for older/newer
+        // versions; hookAllMethods no-ops when method "a" is not declared.
         String[] turingClasses = {
             "com.tencent.turingfd.sdk.xq.Pomegranate",
             "com.tencent.turingfd.sdk.xq.Blueberry",

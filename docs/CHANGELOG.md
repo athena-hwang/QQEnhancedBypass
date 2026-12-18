@@ -2,6 +2,20 @@
 
 ## v3.0.0 (2026-12-18)
 
+### QQ 9.5.0 真机 APK 静态核对(构建 44475,2026-12-17 发布)
+- ✅ 用官方最新 APK(390.6MB / 43 dex / 188 .so)逐项核对全部 hook 目标:
+  - **15 个目标类全部存在**于 dex(NTKickProcessor、MsfCore、TuringWrapper、ChannelManager、
+    ChannelProxyExt、TuringRiskService×2、TuringIDService×2、wlogin w/ErrMsg、
+    RuntimeMonitor、Pomegranate、Blueberry、oqKCa)
+  - 方法级目标 26/28 命中;未命中的 2 个为 ChannelProxyExt.send(9.5.0 未声明,
+    父类 ChannelProxy 亦无)与 Blueberry.a(9.5.0 中为仅构造器类),均为
+    "存在才 hook"的 no-op 形态,已在 NetworkReportHook 注释说明,保留以兼容其他版本
+  - native 层:libMSFKernel.so + libmsfbootV2.so 均存在于 arm64-v8a
+  - ⚠️ QQ 9.5.0 为 arm64-v8a 单 ABI(APK 无 armeabi-v7a 目录);模块 abiFilters
+    保留双 ABI 仍然正确(兼容携带 v7a 库的旧版 QQ)
+- ✅ DexKit 动态检索条件核实:com.tencent.mobileqq.msf.core.wtlogin.* 在
+  classes2.dex 有类定义;oicq.wlogin_sdk.tools.ErrMsg 存在(wtlogin_error 检索可用)
+
 ### 通用型架构(不绑定单一版本)
 - ✅ 合并 dexkit-dynamic-detection 分支的动态检测层,并迁移到 libxposed API 102
   - DexKitDetector:单共享 bridge + 主进程门控(子进程零解析开销)
