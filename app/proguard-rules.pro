@@ -17,3 +17,25 @@
 -keep class io.github.xalsace.qqbypass.hooks.** {
     public *;
 }
+
+# ============================================================
+#  JNI-resolved classes (native code looks these up by NAME)
+# ============================================================
+
+# NativeBypass: JNI symbols Java_io_github_xalsace_qqbypass_NativeBypass_*
+# resolve class + native method names literally.
+-keep class io.github.xalsace.qqbypass.NativeBypass { *; }
+
+# UnifiedHookCoordinator.onNativeDetection(String,String)V is cached and
+# invoked from native hook threads (covered by the hooks.** rule above, but
+# pinned explicitly because the native side resolves it by string).
+-keep class io.github.xalsace.qqbypass.hooks.UnifiedHookCoordinator {
+    public static void onNativeDetection(java.lang.String, java.lang.String);
+}
+
+# ============================================================
+#  DexKit (org.luckypray:dexkit) - JNI + reflection heavy
+# ============================================================
+-keep class org.luckypray.dexkit.** { *; }
+-dontwarn org.luckypray.dexkit.**
+-dontwarn kotlin.**

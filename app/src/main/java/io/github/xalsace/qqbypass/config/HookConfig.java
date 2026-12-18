@@ -1,12 +1,33 @@
 package io.github.xalsace.qqbypass.config;
 
+import java.io.File;
+import java.io.FileInputStream;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Properties;
+
 import io.github.libxposed.api.XposedInterface;
+import io.github.xalsace.qqbypass.XposedEntry;
 
 /**
  * Central configuration for hook modules (modern libxposed / LSPosed API).
  *
  * Holds the XposedInterface of the running module entry and the target
  * app's ClassLoader, both captured in {@code XposedEntry.onPackageReady}.
+ *
+ * <p>Every toggle/fake value below can ALSO be changed at runtime without
+ * recompiling, via an external properties file. {@link #loadExternalConfig()}
+ * probes the candidate paths (in order, first readable wins):</p>
+ * <ol>
+ *   <li>/data/local/tmp/qqbypass.conf  (adb push, shell-writable)</li>
+ *   <li>/sdcard/Android/data/io.github.xalsace.qqbypass/files/qqbypass.conf</li>
+ *   <li>/storage/emulated/0/Android/data/io.github.xalsace.qqbypass/files/qqbypass.conf</li>
+ * </ol>
+ *
+ * <p>See {@code config/qqbypass.conf.example} in the repo for the full key
+ * list. {@link #applyProperty(String, String)} is pure (no Android classes)
+ * and unit-tested.</p>
  */
 public class HookConfig {
 
@@ -23,6 +44,9 @@ public class HookConfig {
     public static boolean ENABLE_RUNTIME_BYPASS = true;
     public static boolean ENABLE_QQ950_PATCH = true;        // QQ 9.3.50 detection-point completion
     public static boolean ENABLE_QQ950_RISK_BLOCK = true;   // Tier 2: object-return risk blocks (NPE-caveat; disable if NPE appears)
+    public static boolean ENABLE_DYNAMIC_HOOKS = true;      // DexKit dynamic detection layer (main process)
+    public static boolean ENABLE_MSF_SIGNATURE_HOOKS = true; // Native signature-bypass experiment (16-byte compare spoof)
+    public static boolean ENABLE_NATIVE_CALLBACKS = true;   // Native -> Java event channel
 
     // Verbose logging
     public static boolean VERBOSE_LOGGING = true;
@@ -31,6 +55,37 @@ public class HookConfig {
     public static String FAKE_IMEI = null; // null = use real device info
     public static String FAKE_ANDROID_ID = null;
     public static String FAKE_SERIAL = null;
+    public static String FAKE_DEVICE_ID = null; // null = fall back to FAKE_IMEI for consistency
+
+    // Root-manager packages hidden from PackageManager queries.
+    // Matching = exact (case-insensitive) OR the contains-heuristics in isRootPackage.
+    // Extra entries can be added at runtime via the root.packages config key.
+    public static final List<String> ROOT_PACKAGES = new ArrayList<>(Arrays.asList(
+        "com.topjohnwu.magisk",
+        "com.topjohnwu.magisk.delta",
+        "io.github.vvb2060.magisk",
+        "me.topjohnwu.magisk.canary",
+        "eu.chainfire.supersu",
+        "eu.chainfire.supersu.pro",
+        "com.koushikdutta.superuser",
+        "com.noshufou.android.su",
+        "com.noshufou.android.su.elite",
+        "com.stericson.RootTools",
+        "com.stericson.RootShell"
+    ));
+
+    // ---- Runtime diagnostics (filled in onPackageReady) ----
+    public static String qqVersionName = "unknown";
+    public static int qqVersionCode = 0;
+    public static boolean isMainProcess = false;
+    public static String loadedConfigPath = null;
+
+    /** Candidate external-config paths, probed in order by loadExternalConfig(). */
+    public static final String[] CONFIG_PATHS = {
+        "/data/local/tmp/qqbypass.conf",
+        "/sdcard/Android/data/io.github.xalsace.qqbypass/files/qqbypass.conf",
+        "/storage/emulated/0/Android/data/io.github.xalsace.qqbypass/files/qqbypass.conf",
+    };
 
     public static void init(XposedInterface xposed, ClassLoader cl) {
         HookConfig.xposed = xposed;
@@ -43,5 +98,132 @@ public class HookConfig {
 
     public static ClassLoader getClassLoader() {
         return classLoader;
+    }
+
+    // ------------------------------------------------------------------
+    // Root package filtering
+    // ------------------------------------------------------------------
+
+    /** True when {@code pkg} names a root manager / root-framework package. */
+    public static boolean isRootPackage(String pkg) {
+        if (pkg == null) return false;
+        String lower = pkg.toLowerCase();
+
+        synchronized (ROOT_PACKAGES) {
+            for (String p : ROOT_PACKAGES) {
+                if (p != null && lower.equals(p.toLowerCase())) return true;
+            }
+        }
+
+        // Contains-heuristics catch manager variants/forks not in the list.
+        return lower.contains("magisk") || lower.contains("supersu")
+            || lower.contains("superuser") || lower.contains("roottools")
+            || lower.contains("kernelsu") || lower.contains("topjohnwu")
+            || lower.contains("rootshell");
+    }
+
+    // ------------------------------------------------------------------
+    // External config file (no-recompile tuning)
+    // ------------------------------------------------------------------
+
+    /**
+     * Probe {@link #CONFIG_PATHS} for a readable properties file and apply it.
+     * First readable file wins. Missing file = compiled-in defaults, no error.
+     */
+    public static void loadExternalConfig() {
+        for (String path : CONFIG_PATHS) {
+            File f = new File(path);
+            if (!f.canRead()) continue;
+            try {
+                Properties props = new Properties();
+                FileInputStream in = new FileInputStream(f);
+                try {
+                    props.load(in);
+                } finally {
+                    in.close();
+                }
+
+                int applied = 0;
+                int ignored = 0;
+                for (String name : props.stringPropertyNames()) {
+                    if (applyProperty(name, props.getProperty(name))) applied++;
+                    else ignored++;
+                }
+                loadedConfigPath = path;
+                XposedEntry.log("Loaded external config " + path
+                    + " (" + applied + " keys applied"
+                    + (ignored > 0 ? ", " + ignored + " ignored" : "") + ")");
+                return;
+            } catch (Throwable t) {
+                XposedEntry.log("External config " + path + " unreadable: " + t.getMessage());
+            }
+        }
+        XposedEntry.log("No external config found; using compiled-in defaults "
+            + "(push config/qqbypass.conf to /data/local/tmp/qqbypass.conf to tune)");
+    }
+
+    /**
+     * Apply one config key. Pure Java (no Android classes) so it is directly
+     * unit-testable. Returns true when the key was recognized.
+     *
+     * <p>Keys: enable.{nativehooks,rootbypass,xposedbypass,debugbypass,
+     * devicespoof,networkintercept,runtimebypass,qq950patch,qq950riskblock,
+     * dynamichooks,msfsignaturehooks,nativecallbacks}, verbose,
+     * fake.{imei,androidid,serial,deviceid}, root.packages (comma-separated).</p>
+     */
+    public static boolean applyProperty(String key, String value) {
+        if (key == null) return false;
+        String k = key.trim().toLowerCase();
+        String v = value == null ? "" : value.trim();
+
+        switch (k) {
+            case "enable.nativehooks":       ENABLE_NATIVE_HOOKS = parseBool(v, ENABLE_NATIVE_HOOKS); return true;
+            case "enable.rootbypass":        ENABLE_ROOT_BYPASS = parseBool(v, ENABLE_ROOT_BYPASS); return true;
+            case "enable.xposedbypass":      ENABLE_XPOSED_BYPASS = parseBool(v, ENABLE_XPOSED_BYPASS); return true;
+            case "enable.debugbypass":       ENABLE_DEBUG_BYPASS = parseBool(v, ENABLE_DEBUG_BYPASS); return true;
+            case "enable.devicespoof":       ENABLE_DEVICE_SPOOF = parseBool(v, ENABLE_DEVICE_SPOOF); return true;
+            case "enable.networkintercept":  ENABLE_NETWORK_INTERCEPT = parseBool(v, ENABLE_NETWORK_INTERCEPT); return true;
+            case "enable.runtimebypass":     ENABLE_RUNTIME_BYPASS = parseBool(v, ENABLE_RUNTIME_BYPASS); return true;
+            case "enable.qq950patch":        ENABLE_QQ950_PATCH = parseBool(v, ENABLE_QQ950_PATCH); return true;
+            case "enable.qq950riskblock":    ENABLE_QQ950_RISK_BLOCK = parseBool(v, ENABLE_QQ950_RISK_BLOCK); return true;
+            case "enable.dynamichooks":      ENABLE_DYNAMIC_HOOKS = parseBool(v, ENABLE_DYNAMIC_HOOKS); return true;
+            case "enable.msfsignaturehooks": ENABLE_MSF_SIGNATURE_HOOKS = parseBool(v, ENABLE_MSF_SIGNATURE_HOOKS); return true;
+            case "enable.nativecallbacks":   ENABLE_NATIVE_CALLBACKS = parseBool(v, ENABLE_NATIVE_CALLBACKS); return true;
+
+            case "verbose":
+            case "verbose.logging":          VERBOSE_LOGGING = parseBool(v, VERBOSE_LOGGING); return true;
+
+            case "fake.imei":                FAKE_IMEI = emptyToNull(v); return true;
+            case "fake.androidid":           FAKE_ANDROID_ID = emptyToNull(v); return true;
+            case "fake.serial":              FAKE_SERIAL = emptyToNull(v); return true;
+            case "fake.deviceid":            FAKE_DEVICE_ID = emptyToNull(v); return true;
+
+            case "root.packages":
+                if (!v.isEmpty()) {
+                    synchronized (ROOT_PACKAGES) {
+                        for (String p : v.split(",")) {
+                            String t = p.trim();
+                            if (!t.isEmpty() && !ROOT_PACKAGES.contains(t)) ROOT_PACKAGES.add(t);
+                        }
+                    }
+                }
+                return true;
+
+            default:
+                return false;
+        }
+    }
+
+    private static boolean parseBool(String v, boolean def) {
+        if (v.isEmpty()) return def;
+        if ("true".equalsIgnoreCase(v) || "1".equals(v) || "yes".equalsIgnoreCase(v)
+                || "on".equalsIgnoreCase(v)) return true;
+        if ("false".equalsIgnoreCase(v) || "0".equals(v) || "no".equalsIgnoreCase(v)
+                || "off".equalsIgnoreCase(v)) return false;
+        return def;
+    }
+
+    private static String emptyToNull(String v) {
+        return v.isEmpty() ? null : v;
     }
 }

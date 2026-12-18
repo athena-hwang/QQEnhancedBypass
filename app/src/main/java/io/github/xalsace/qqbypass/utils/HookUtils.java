@@ -157,6 +157,34 @@ public class HookUtils {
     }
 
     // ------------------------------------------------------------------
+    // Hook a resolved Member (e.g. from DexKit MethodData.getMethodInstance)
+    // ------------------------------------------------------------------
+
+    /**
+     * Hook a resolved {@link java.lang.reflect.Member}, typically obtained from a
+     * DexKit {@code MethodData.getMethodInstance(classLoader)} lookup. Supports
+     * methods (with exception mode) and constructors.
+     */
+    public static void hookMember(java.lang.reflect.Member member, Hooker hooker) {
+        hookMember(member, ExceptionMode.DEFAULT, hooker);
+    }
+
+    public static void hookMember(java.lang.reflect.Member member, ExceptionMode mode, Hooker hooker) {
+        try {
+            if (member instanceof Method) {
+                ctx().hook((Method) member).setExceptionMode(mode).intercept(hooker);
+            } else if (member instanceof Constructor) {
+                ctx().hook((Constructor) member).intercept(hooker);
+            } else {
+                throw new IllegalArgumentException("Not a method or constructor: " + member);
+            }
+            log("Hooked member: " + member);
+        } catch (Throwable t) {
+            log("Failed to hook member: " + member + " - " + t.getMessage());
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Hook a constructor (legacy XposedHelpers.findAndHookConstructor)
     // ------------------------------------------------------------------
 

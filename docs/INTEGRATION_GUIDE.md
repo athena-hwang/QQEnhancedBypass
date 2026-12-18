@@ -55,12 +55,17 @@ extern "C" void notifyDetectionNative(jstring event, jstring data) {
 }
 ```
 
-#### Native → Java 通信
+#### Native → Java 通信（v3.0 已实现）
 
 ```cpp
-// Native 层检测到事件（通过 JNI 回调）
-// TODO: 可以扩展为主动回调 Java 层
+// native-bypass.cpp: JNI_OnLoad 缓存 JavaVM；
+// registerNativeCallbackNative 缓存 UnifiedHookCoordinator.onNativeDetection 方法 ID；
+// hook 线程通过 native_notify_java() 主动上报（自动 AttachCurrentThread）。
+native_notify_java("maps_filtered", "/proc/self/maps");
 ```
+
+Java 侧 `UnifiedHookCoordinator.onNativeDetection(event, data)` 记录事件计数并打日志；
+钩子统计计数器（fopen/fgets/access/signature）也已接通 `getHookStatisticsNative()`。
 
 ### 3. 分层防护策略
 

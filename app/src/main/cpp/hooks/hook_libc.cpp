@@ -1,5 +1,6 @@
 #include "hook_libc.h"
 #include "../utils/log.h"
+#include "../utils/stats.h"
 #include <bytehook.h>
 #include <stdio.h>
 #include <string.h>
@@ -66,7 +67,11 @@ static FILE* fake_fopen(const char* path, const char* mode) {
     if (path && strcmp(path, "/proc/self/maps") == 0) {
         LOGI("Intercepted fopen: /proc/self/maps");
         FILE* fake = build_filtered_maps();
-        if (fake) return fake;
+        if (fake) {
+            native_stats_bump("fopen");
+            native_notify_java("maps_filtered", "/proc/self/maps");
+            return fake;
+        }
     }
     return BYTEHOOK_CALL_PREV(fake_fopen, path, mode);
 }
@@ -78,6 +83,7 @@ static char* fake_fgets(char* s, int size, FILE* stream) {
     char* result = BYTEHOOK_CALL_PREV(fake_fgets, s, size, stream);
     if (result && s && strncmp(s, "TracerPid:", 10) == 0) {
         snprintf(s, size, "TracerPid:\t0\n");
+        native_stats_bump("fgets");
     }
     return result;
 }
@@ -108,6 +114,7 @@ static int fake_access(const char* pathname, int mode) {
         for (int i = 0; hidden[i]; i++) {
             if (strstr(pathname, hidden[i])) {
                 LOGD("Hidden path access: %s", pathname);
+                native_stats_bump("access");
                 return -1;
             }
         }

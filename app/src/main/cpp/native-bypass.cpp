@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <bytehook.h>
 #include "utils/log.h"
+#include "utils/stats.h"
 #include "hooks/hook_libc.h"
 #include "hooks/hook_libfekit.h"
 #include "hooks/hook_libturingxq.h"
@@ -26,11 +27,32 @@
  * - libMSFKernel.so: qimei36 fingerprint injection (QQ 9.3.50+)
  * - libQSec.so: Anti-hook detection (dlopen/dlsym/dladdr)
  * - libturingmfa.so: Risk reporting channel
- * - libMSF hooks: Signature verification (experimental)
+ * - libMSF/libmsfbootV2: Signature verification (experimental, toggleable)
+ *
+ * Java <-> Native channels (both directions are live):
+ * - Java -> Native: NativeBypass.notifyDetection / initNativeHooks
+ * - Native -> Java: registerNativeCallbackNative caches
+ *   UnifiedHookCoordinator.onNativeDetection and hook threads report events.
  */
 
 static bool g_hooks_installed = false;
 static pthread_mutex_t g_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+// ---- Java <-> Native callback channel (Native -> Java) ----
+static JavaVM* g_javaVm = nullptr;
+static jclass g_coordinator_cls = nullptr;      // global ref, cached
+static jmethodID g_onNativeDetection_mid = nullptr;
+static volatile bool g_callbacks_enabled = false;
+
+// ---- Feature flags (set from Java before install thread starts) ----
+static volatile bool g_signature_hooks_enabled = true;
+
+// ---- Shared interception counters (bumped by hook_libc / hook_libmsf) ----
+static int g_fopen_intercepts = 0;
+static int g_fgets_intercepts = 0;
+static int g_system_blocks = 0;
+static int g_access_blocks = 0;
+static int g_signature_spoofs = 0;
 
 /**
  * Install all hooks in a background thread
@@ -75,8 +97,12 @@ static void* install_hooks_thread(void* arg) {
     install_msfkernel_hooks();   // qimei36 fingerprint injection
     install_turingmfa_hooks();   // Risk reporting channel
 
-    // 5. libMSF hooks (signature verification - experimental, disabled for stability)
-    // hook_libmsf::install_hooks();
+    // 5. libMSF/libmsfbootV2 signature verification (experimental, Java-toggleable)
+    if (g_signature_hooks_enabled) {
+        hook_libmsf::install_hooks();
+    } else {
+        LOGI("libMSF signature hooks disabled by config");
+    }
 
     g_hooks_installed = true;
     LOGI("=== All Native Hooks Installed Successfully ===");
@@ -109,6 +135,55 @@ Java_io_github_xalsace_qqbypass_NativeBypass_initNativeHooksNative(JNIEnv* env, 
 }
 
 /**
+ * Cache the Java callback target so native hook threads can report events.
+ * Called from Java (UnifiedHookCoordinator.registerNativeCallbacks) via
+ * NativeBypass.registerNativeCallback().
+ */
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_xalsace_qqbypass_NativeBypass_registerNativeCallbackNative(JNIEnv* env, jclass clazz) {
+    if (g_coordinator_cls != nullptr) {
+        // Re-register: drop the old global ref first
+        env->DeleteGlobalRef(g_coordinator_cls);
+        g_coordinator_cls = nullptr;
+        g_callbacks_enabled = false;
+    }
+
+    jclass local = env->FindClass("io/github/xalsace/qqbypass/hooks/UnifiedHookCoordinator");
+    if (local == nullptr) {
+        env->ExceptionClear();
+        LOGE("Coordinator class not found; callback channel not registered");
+        return;
+    }
+
+    g_coordinator_cls = (jclass) env->NewGlobalRef(local);
+    env->DeleteLocalRef(local);
+
+    g_onNativeDetection_mid = env->GetStaticMethodID(
+        g_coordinator_cls, "onNativeDetection", "(Ljava/lang/String;Ljava/lang/String;)V");
+    if (g_onNativeDetection_mid == nullptr) {
+        env->ExceptionClear();
+        LOGE("onNativeDetection(String,String)V not found; callback channel not registered");
+        env->DeleteGlobalRef(g_coordinator_cls);
+        g_coordinator_cls = nullptr;
+        return;
+    }
+
+    g_callbacks_enabled = true;
+    LOGI("Native->Java callback channel armed (UnifiedHookCoordinator.onNativeDetection)");
+}
+
+/**
+ * Set the experimental signature-hook feature flag (called from Java before
+ * initNativeHooks).
+ */
+extern "C" JNIEXPORT void JNICALL
+Java_io_github_xalsace_qqbypass_NativeBypass_setSignatureHookEnabledNative(
+    JNIEnv* env, jclass clazz, jboolean enabled) {
+    g_signature_hooks_enabled = (enabled == JNI_TRUE);
+    LOGI("Signature hook flag set to %s", g_signature_hooks_enabled ? "true" : "false");
+}
+
+/**
  * Check if hooks are installed
  */
 extern "C" JNIEXPORT jboolean JNICALL
@@ -129,7 +204,7 @@ Java_io_github_xalsace_qqbypass_NativeBypass_getHookStatusNative(JNIEnv* env, jc
 }
 
 /**
- * Notify Native layer about Java detection event (Java → Native communication)
+ * Notify Native layer about Java detection event (Java -> Native communication)
  */
 extern "C" JNIEXPORT void JNICALL
 Java_io_github_xalsace_qqbypass_NativeBypass_notifyDetectionNative(
@@ -138,7 +213,7 @@ Java_io_github_xalsace_qqbypass_NativeBypass_notifyDetectionNative(
     const char* event_str = env->GetStringUTFChars(event, nullptr);
     const char* data_str = env->GetStringUTFChars(data, nullptr);
 
-    LOGI("[Java→Native] Detection event: %s, data: %s", event_str, data_str);
+    LOGI("[Java->Native] Detection event: %s, data: %s", event_str, data_str);
 
     // Handle different events
     if (strcmp(event_str, "file_blocked") == 0) {
@@ -164,7 +239,8 @@ Java_io_github_xalsace_qqbypass_NativeBypass_isHookActiveNative(
     // Check specific hooks
     if (strcmp(hook_name, "fopen") == 0 ||
         strcmp(hook_name, "fgets") == 0 ||
-        strcmp(hook_name, "system") == 0) {
+        strcmp(hook_name, "system") == 0 ||
+        strcmp(hook_name, "access") == 0) {
         is_active = g_hooks_installed;
     }
 
@@ -175,29 +251,86 @@ Java_io_github_xalsace_qqbypass_NativeBypass_isHookActiveNative(
 /**
  * Get detailed hook statistics
  */
-static int g_fopen_intercepts = 0;
-static int g_fgets_intercepts = 0;
-static int g_system_blocks = 0;
-
 extern "C" JNIEXPORT jstring JNICALL
 Java_io_github_xalsace_qqbypass_NativeBypass_getHookStatisticsNative(
     JNIEnv* env, jclass clazz) {
 
-    char stats[512];
+    char stats[768];
     snprintf(stats, sizeof(stats),
         "Native Hook Statistics:\n"
         "- Hooks Installed: %s\n"
+        "- Java callback channel: %s\n"
         "- fopen intercepts: %d\n"
-        "- fgets intercepts: %d\n"
+        "- fgets (TracerPid) spoofs: %d\n"
+        "- access() hides: %d\n"
+        "- signature spoofs: %d\n"
         "- system() blocks: %d\n"
         "- Protection Level: %s",
         g_hooks_installed ? "Yes" : "No",
+        g_callbacks_enabled ? "registered" : "not registered",
         g_fopen_intercepts,
         g_fgets_intercepts,
+        g_access_blocks,
+        g_signature_spoofs,
         g_system_blocks,
         g_hooks_installed ? "Full (80%)" : "Partial (30%)");
 
     return env->NewStringUTF(stats);
+}
+
+// =====================================================================
+// Service functions used by the hook modules (utils/stats.h)
+// =====================================================================
+
+/**
+ * Bump a shared interception counter. kind is one of:
+ * "fopen", "fgets", "system", "access", "signature".
+ */
+void native_stats_bump(const char* kind) {
+    if (!kind) return;
+    if (strcmp(kind, "fopen") == 0) g_fopen_intercepts++;
+    else if (strcmp(kind, "fgets") == 0) g_fgets_intercepts++;
+    else if (strcmp(kind, "system") == 0) g_system_blocks++;
+    else if (strcmp(kind, "access") == 0) g_access_blocks++;
+    else if (strcmp(kind, "signature") == 0) g_signature_spoofs++;
+}
+
+/**
+ * Fire the Native -> Java event channel (no-op until registered).
+ * Attaches the current thread when called from a non-Java thread.
+ */
+void native_notify_java(const char* event, const char* data) {
+    if (!g_callbacks_enabled || g_coordinator_cls == nullptr || g_onNativeDetection_mid == nullptr
+            || g_javaVm == nullptr) {
+        return;
+    }
+
+    JNIEnv* env = nullptr;
+    bool attached = false;
+    jint getEnvRet = g_javaVm->GetEnv((void**)&env, JNI_VERSION_1_6);
+    if (getEnvRet == JNI_EDETACHED) {
+        if (g_javaVm->AttachCurrentThread(&env, nullptr) != JNI_OK) {
+            return;
+        }
+        attached = true;
+    } else if (getEnvRet != JNI_OK || env == nullptr) {
+        return;
+    }
+
+    jstring je = env->NewStringUTF(event ? event : "");
+    jstring jd = env->NewStringUTF(data ? data : "");
+    if (je && jd) {
+        env->CallStaticVoidMethod(g_coordinator_cls, g_onNativeDetection_mid, je, jd);
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+    }
+    if (je) env->DeleteLocalRef(je);
+    if (jd) env->DeleteLocalRef(jd);
+
+    if (attached) {
+        g_javaVm->DetachCurrentThread();
+    }
 }
 
 /**
@@ -205,6 +338,9 @@ Java_io_github_xalsace_qqbypass_NativeBypass_getHookStatisticsNative(
  */
 JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     LOGI("=== Native Bypass Library Loaded ===");
+
+    // Cache the JVM so native hook threads can call back into Java later.
+    g_javaVm = vm;
 
     JNIEnv* env;
     if (vm->GetEnv((void**)&env, JNI_VERSION_1_6) != JNI_OK) {

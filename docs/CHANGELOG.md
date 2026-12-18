@@ -1,5 +1,43 @@
 # QQ Enhanced Bypass - 更新日志
 
+## v3.0.0 (2026-12-18)
+
+### 通用型架构(不绑定单一版本)
+- ✅ 合并 dexkit-dynamic-detection 分支的动态检测层,并迁移到 libxposed API 102
+  - DexKitDetector:单共享 bridge + 主进程门控(子进程零解析开销)
+  - 5 个 Dynamic* hook:混淆检测点运行时定位(su 检查器/maps 读取器/ArtMethod 检测器/设备信息读取器/exec 调用方)
+- ✅ 静态层保持框架级 hook + classExists() 门控(新版本缺失目标自动跳过)
+- ✅ 运行时记录 QQ 版本号(versionName/versionCode),便于按日志定位失效模块
+
+### 遗留项清理
+- ✅ RootDetectionHook.hookPackageManager:no-op 占位 → 真实 root 包过滤(NameNotFoundException + 安装列表过滤,列表可配置)
+- ✅ UnifiedHookCoordinator.registerNativeCallbacks:空实现 → Native→Java JNI 回调通道(JavaVM/方法 ID 缓存,跨线程 Attach)
+- ✅ native-bypass.cpp:统计计数器接通(fopen/fgets/access/signature,原先恒为 0)
+- ✅ XposedDetectionHook.hookProcMapsReading:死过滤 → FileReader 构造跟踪 + readLine 过滤 + read(char[]) 缓冲区抹除 + BufferedReader lock 链修复
+- ✅ DeviceInfoHook.cachedDeviceId:死字段 → FAKE_DEVICE_ID 独立配置 + getDeviceId 专用缓存回退
+- ✅ DebugDetectionHook:新增 Debug.isDebuggerConnected 通用 hook(全进程生效,不依赖 DexKit)
+- ✅ Dynamic 层与静态层去重(File.exists / ProcessBuilder.start / isDebuggerConnected 不重复挂)
+- ✅ hook_libmsf:空壳 → 真实实现(libMSFKernel/libmsfbootV2 范围内 16 字节摘要比对伪装,可配置开关)
+
+### 配置系统(无需重新编译)
+- ✅ HookConfig.loadExternalConfig:探测 /data/local/tmp 与外部存储三级路径
+- ✅ 12 个模块开关 + 4 个伪造字段 + root.packages 追加 + verbose
+- ✅ applyProperty 纯函数 + HookConfigTest JVM 单元测试(9 用例)
+
+### 构建与测试
+- ✅ build.gradle:+dexkit 2.0.0、+kotlin-stdlib 1.8.22、+junit、testOptions
+- ✅ proguard:NativeBypass/UnifiedHookCoordinator JNI keep + dexkit/kotlin keep
+- ✅ scripts/device_test.sh 真机冒烟脚本
+- ✅ config/qqbypass.conf.example 配置模板
+
+### 已知限制(当前)
+- 服务端风控无法客户端绕过(固有)
+- 签名校验绕过为实验性(PLT 级 16 字节比对伪装)
+- 需要 inline hook 的深度 native 检测仍未覆盖
+- 真机回归仅覆盖 QQ 9.3.50(其他版本由动态层兜底)
+
+---
+
 ## v1.0.0 (2026-08-20)
 
 ### 新功能
@@ -57,16 +95,16 @@
 ## 未来计划
 
 ### v1.1.0
-- [ ] 添加 JNI 层 Hook 支持
-- [ ] 配置文件支持（无需重编译）
-- [ ] 版本检测与自动适配
+- [x] 添加 JNI 层 Hook 支持（v2.0：ByteHook native 层）
+- [x] 配置文件支持（无需重编译）（v3.0：qqbypass.conf）
+- [x] 版本检测与自动适配（v3.0：运行时版本记录 + DexKit 动态层）
 - [ ] 性能优化
 
 ### v2.0.0
-- [ ] Native Hook 集成（Dobby/Frida）
-- [ ] 完整的 libfekit.so 绕过
-- [ ] ART 完整性检查对抗
-- [ ] 自动化测试框架
+- [x] Native Hook 集成（实际用 ByteHook 实现，替代 Dobby/Frida 方案）
+- [x] 完整的 libfekit.so 绕过（strstr 代理过滤）
+- [x] ART 完整性检查对抗（native hook + 动态中和）
+- [x] 自动化测试框架（v3.0：JVM 单元测试 + 真机冒烟脚本）
 
 ---
 

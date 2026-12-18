@@ -19,6 +19,13 @@ public class UnifiedHookCoordinator {
 
     private static boolean nativeLayerAvailable = false;
 
+    /** True once the Native -> Java JNI callback channel was registered. */
+    private static volatile boolean nativeCallbacksRegistered = false;
+
+    /** Count of events the Native layer reported to Java. */
+    private static final java.util.concurrent.atomic.AtomicInteger nativeEventCount =
+        new java.util.concurrent.atomic.AtomicInteger();
+
     public static void initialize() {
         XposedEntry.log("=== Initializing Unified Hook Coordinator ===");
 
@@ -40,6 +47,10 @@ public class UnifiedHookCoordinator {
      * Initialize Native integration
      */
     private static void initNativeIntegration() {
+        // Feature flags must be set BEFORE init: the native layer reads them
+        // while spawning its install thread.
+        NativeBypass.setSignatureHookEnabled(HookConfig.ENABLE_MSF_SIGNATURE_HOOKS);
+
         // Initialize Native hooks
         NativeBypass.initNativeHooks();
 
@@ -51,8 +62,43 @@ public class UnifiedHookCoordinator {
      * Register callbacks for Native -> Java communication
      */
     private static void registerNativeCallbacks() {
-        // Native layer can notify Java layer through JNI
-        // e.g., when a detection is blocked at Native level
+        // Real Native -> Java channel: the native side caches the
+        // UnifiedHookCoordinator.onNativeDetection(String, String) method id and
+        // calls it from its hook threads (e.g. when /proc/self/maps got filtered
+        // at the fopen level or a suspicious access() was hidden).
+        if (!HookConfig.ENABLE_NATIVE_CALLBACKS) {
+            XposedEntry.log("[Coordinator] Native->Java callbacks disabled by config");
+            return;
+        }
+
+        try {
+            NativeBypass.registerNativeCallback();
+            nativeCallbacksRegistered = true;
+            XposedEntry.log("[Coordinator] Native->Java callback channel registered");
+        } catch (Throwable t) {
+            XposedEntry.log("[Coordinator] Native callback registration failed: " + t.getMessage());
+        }
+    }
+
+    /** True when the Native -> Java event channel is live. */
+    public static boolean isNativeCallbackRegistered() {
+        return nativeCallbacksRegistered;
+    }
+
+    /** How many Native -> Java events arrived so far. */
+    public static int getNativeEventCount() {
+        return nativeEventCount.get();
+    }
+
+    /**
+     * JNI callback target: invoked from native code as
+     * {@code UnifiedHookCoordinator.onNativeDetection(String event, String data)}.
+     * Must stay public static with this exact signature - the native side
+     * resolves it by name.
+     */
+    public static void onNativeDetection(String event, String data) {
+        int n = nativeEventCount.incrementAndGet();
+        XposedEntry.log("[Native->Java #" + n + "] " + event + ": " + data);
     }
 
     /**

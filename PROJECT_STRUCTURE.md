@@ -22,40 +22,48 @@ app/                       Android 应用模块
 ├── proguard-rules.pro     混淆规则
 └── src/main/
     ├── AndroidManifest.xml
-    ├── assets/
+    ├── resources/META-INF/xposed/
     │   └── java_init.list / module.prop / scope.list  (modern entry + metadata)
     ├── res/               Android 资源文件
     └── java/              Java 源码
         └── io/github/xalsace/qqbypass/
-            ├── XposedEntry.java              主入口
-            ├── NativeBypass.java             JNI 桥接
+            ├── XposedEntry.java              主入口(进程门控 + DexKit 引导 + 版本探测)
+            ├── NativeBypass.java             JNI 桥接(含回调注册/签名开关)
             ├── config/                       配置
-            │   └── HookConfig.java           全局配置
-            ├── hooks/                        Hook 模块
-            │   ├── UnifiedHookCoordinator.java  统一协调器
+            │   └── HookConfig.java           全局配置(支持外部配置文件)
+            ├── detector/                     动态检测
+            │   └── DexKitDetector.java       DexKit 单共享 bridge 扫描器
+            ├── hooks/                        Hook 模块(静态层)
+            │   ├── UnifiedHookCoordinator.java  统一协调器(Native↔Java 通道)
             │   ├── NetworkReportHook.java    网络拦截
             │   ├── RootDetectionHook.java    Root 检测
             │   ├── XposedDetectionHook.java  Xposed 检测
             │   ├── DeviceInfoHook.java       设备信息
             │   ├── DebugDetectionHook.java   调试检测
-            │   └── RuntimeMonitorHook.java   运行时监控
+            │   ├── RuntimeMonitorHook.java   运行时监控
+            │   ├── QQ950PatchHook.java       QQ 9.3.50 检测点补丁(classExists 门控)
+            │   └── Dynamic*Hook.java         DexKit 动态层(5 个,主进程)
             └── utils/                        工具类
-                └── HookUtils.java            Hook 工具
+                └── HookUtils.java            Hook 工具(hookMember 等)
     └── cpp/               Native 源码（C++）
-        ├── CMakeLists.txt                   主 CMake 配置
-        ├── native-bypass.cpp                JNI 主入口
-        ├── dobby/                           Dobby Hook 框架
-        │   ├── source/                      ⚠️ 需手动克隆 Dobby 源码到这里
-        │   ├── CMakeLists.txt               Dobby 包装配置
-        │   └── README.md                    Dobby 集成说明
+        ├── CMakeLists.txt                   主 CMake 配置(ByteHook 经 prefab 引入)
+        ├── native-bypass.cpp                JNI 主入口(回调通道 + 统计)
         ├── hooks/                           Native Hook 实现
-        │   ├── hook_libc.cpp                文件 I/O 拦截
-        │   ├── hook_libfekit.cpp            libfekit.so 绕过
+        │   ├── hook_libc.cpp                文件 I/O 拦截(maps/TracerPid/access)
+        │   ├── hook_libfekit.cpp            libfekit.so 绕过(strstr 代理)
         │   ├── hook_libturingxq.cpp         libturingxq.so 绕过
-        │   └── hook_libmsf.cpp              libMSF 绕过
+        │   ├── hook_libmsf.cpp              libMSF 签名绕过(实验性)
+        │   ├── hook_libmsfkernel.cpp        qimei36 指纹注入拦截
+        │   ├── hook_libqsec.cpp             反 hook 检测(dlopen/dlsym/dladdr)
+        │   └── hook_libturingmfa.cpp        风控上报通道
         └── utils/                           工具类
             ├── log.h/cpp                    日志工具
-            └── elf_utils.h/cpp              ELF 解析工具
+            └── stats.h                      统计/回调服务声明
+
+scripts/
+└── device_test.sh         真机冒烟测试(安装→冷启动→标记检查)
+config/
+└── qqbypass.conf.example  运行时配置模板(推送到 /data/local/tmp/)
 
 docs/                      详细文档目录
 ├── BUILD_GUIDE.md         编译打包完整指南
@@ -102,7 +110,7 @@ docs/                      详细文档目录
 ## ⚠️ 重要文件
 
 ### 必须手动配置
-- `app/src/main/cpp/dobby/source/` - 需克隆 Dobby 源码到这里
+- 无。ByteHook 1.0.2 经 Maven AAR + prefab 自动引入(早期版本的 dobby/ 手动克隆说明已过时)
 
 ### 编译时自动生成
 - `.gradle/` - Gradle 缓存（Android Studio 自动生成）
@@ -116,11 +124,7 @@ docs/                      详细文档目录
 ## 🚀 使用流程
 
 ```bash
-1. 克隆 Dobby 源码
-   cd app/src/main/cpp/dobby
-   git clone https://github.com/jmpews/Dobby.git source
-
-2. 用 Android Studio 打开项目
+1. 用 Android Studio 打开项目
    File → Open → 选择 QQEnhancedBypass
 
 3. 等待 Gradle 同步完成

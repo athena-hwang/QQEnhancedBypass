@@ -113,3 +113,44 @@ layer). Then:
 gradlew.bat :app:assembleRelease      # Windows
 ./gradlew :app:assembleRelease        # Linux/macOS
 ```
+
+
+---
+
+## v3.0.0 增补:DexKit 动态层合并 + 遗留项清理(2026-12-18)
+
+在 libxposed API 102 迁移(见上文)基础上,本分支进一步成为**通用型**模块:
+
+### 1. 动态检测层(来自 dexkit-dynamic-detection 分支,已适配新 API)
+- `detector/DexKitDetector.java`:`XposedBridge.log` → `XposedEntry.log` 桥接;单共享 bridge、主进程门控、descriptor 去重缓存设计原样保留
+- 5 个 `Dynamic*Hook`:`XC_MethodHook` before/after → `Hooker` 链式拦截器
+  - before+setResult → `return x;`(不 proceed)
+  - after+setResult → `chain.proceed()` 后改写返回值
+  - before+throw → `ExceptionMode.PASSTHROUGH`
+  - `lpparam.classLoader` → `HookConfig.getClassLoader()`
+- `HookUtils.hookMember(Member, ExceptionMode, Hooker)`:DexKit `MethodData.getMethodInstance()` 解析结果的统一挂接入口(Method/Constructor 分支)
+- 依赖:`org.luckypray:dexkit:2.0.0` + `kotlin-stdlib:1.8.22`(implementation)
+
+### 2. 去重原则
+通用框架 hook 只挂在静态层(全进程生效);Dynamic 层只保留 DexKit 定位的混淆目标:
+- `File.exists`(静态 RootDetectionHook,超集路径表)
+- `ProcessBuilder.start`(静态 RuntimeMonitorHook,root 探针就地改写)
+- `Debug.isDebuggerConnected`(静态 DebugDetectionHook,本次新增)
+
+### 3. 遗留项清理清单
+| 项 | 之前 | 现在 |
+|---|---|---|
+| RootDetectionHook.hookPackageManager | no-op 占位 | PNFE 异常 + 安装列表过滤,列表可配置 |
+| UnifiedHookCoordinator.registerNativeCallbacks | 空方法 | 真实 JNI 回调通道(native_notify_java) |
+| native 统计计数器 | 恒为 0 | hook_libc/hook_libmsf 接通 |
+| XposedDetectionHook maps 过滤 | lock instanceof FileReader 永假 | 构造跟踪 + readLine 过滤 + 缓冲区抹除 |
+| DeviceInfoHook.cachedDeviceId | 死字段 | FAKE_DEVICE_ID + getDeviceId 专用缓存 |
+| hook_libmsf | 空壳日志 | 16 字节摘要比对伪装(可配置) |
+
+### 4. 配置系统
+`HookConfig.loadExternalConfig()` 探测三级路径(/data/local/tmp → 外部存储×2),
+properties 格式;12 开关 + 4 伪造字段 + root.packages + verbose;`applyProperty` 纯函数可单测。
+
+### 5. 测试
+- `app/src/test/.../HookConfigTest.java`:9 个 JVM 单元测试(`./gradlew test`)
+- `scripts/device_test.sh`:真机冒烟(安装→冷启动→logcat 标记检查)

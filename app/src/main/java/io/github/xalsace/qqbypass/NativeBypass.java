@@ -105,6 +105,40 @@ public class NativeBypass {
     }
 
     /**
+     * Register the Native -> Java callback channel.
+     * Caches the UnifiedHookCoordinator.onNativeDetection method id on the
+     * native side so native hook threads can report events back to Java.
+     */
+    public static void registerNativeCallback() {
+        if (!libraryLoaded) {
+            Log.w(TAG, "Native library not loaded, callback not registered");
+            return;
+        }
+
+        try {
+            registerNativeCallbackNative();
+            Log.i(TAG, "Native->Java callback channel registered");
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to register native callback: " + t.getMessage());
+        }
+    }
+
+    /**
+     * Toggle the experimental libMSF signature-bypass hooks. Must be called
+     * BEFORE initNativeHooks(); the flag is latched by the native install
+     * thread. Default when never called: enabled.
+     */
+    public static void setSignatureHookEnabled(boolean enabled) {
+        if (!libraryLoaded) return;
+
+        try {
+            setSignatureHookEnabledNative(enabled);
+        } catch (Throwable t) {
+            Log.w(TAG, "Failed to set signature hook flag: " + t.getMessage());
+        }
+    }
+
+    /**
      * Check if specific Native hook is active
      */
     public static boolean isHookActive(String hookName) {
@@ -135,6 +169,8 @@ public class NativeBypass {
     }
 
     // Native methods
+    private static native void registerNativeCallbackNative();
+    private static native void setSignatureHookEnabledNative(boolean enabled);
     private static native void initNativeHooksNative();
     private static native boolean isHooksInstalledNative();
     private static native String getHookStatusNative();

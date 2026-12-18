@@ -38,6 +38,15 @@ public class XposedDetectionHook {
         "libDalvikLoader"
     };
 
+    /**
+     * FileReader instances constructed for a maps file (identity-tracked via the
+     * constructor hooks below). FileReader does not reliably expose its source
+     * path as a field, so we record the mapping when the reader is built.
+     */
+    private static final java.util.Set<Object> MAPS_READERS =
+        java.util.Collections.synchronizedSet(
+            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+
     public static void hook() {
         if (!HookConfig.ENABLE_XPOSED_BYPASS) return;
 
@@ -100,27 +109,58 @@ public class XposedDetectionHook {
     }
 
     private static void hookProcMapsReading() {
-        // FileReader.read(char[]) - observe only (content filtering needs file-path context)
+        // ---- Track which FileReader instances read maps ----
+        // Constructor hooks record instances whose source path is a maps file.
+        HookUtils.hookConstructor("java.io.FileReader", new Class<?>[]{ String.class }, chain -> {
+            markMapsReaderIfMaps(chain);
+            chain.proceed();
+            return null;
+        });
+        HookUtils.hookConstructor("java.io.FileReader", new Class<?>[]{ File.class }, chain -> {
+            markMapsReaderIfMaps(chain);
+            chain.proceed();
+            return null;
+        });
+
+        // ---- FileReader.readLine: real per-line filter for maps content ----
+        HookUtils.hookMethod(FileReader.class, "readLine", chain -> {
+            String line = (String) chain.proceed();
+            if (line == null) return null;
+            if (isMapsReader(chain.getThisObject()) && containsHookLibrary(line)) {
+                XposedEntry.log("Filtered hook library from maps: "
+                    + line.substring(0, Math.min(50, line.length())));
+                return null; // skip this line
+            }
+            return line;
+        });
+
+        // ---- FileReader.read(char[]): blank suspicious lines in the buffer ----
         HookUtils.hookMethod(FileReader.class, "read", new Class<?>[]{ char[].class }, chain -> {
             Object result = chain.proceed();
+            blankMapsBufferIfSuspicious(chain, result, 0);
             return result;
         });
 
-        // BufferedReader.readLine for /proc/self/maps
+        // ---- FileReader.read(char[], int, int): same, honouring offsets ----
+        HookUtils.hookMethod(FileReader.class, "read",
+            new Class<?>[]{ char[].class, int.class, int.class }, chain -> {
+                Object result = chain.proceed();
+                blankMapsBufferIfSuspicious(chain, result, -1); // -1 = offsets come from args
+                return result;
+            });
+
+        // ---- BufferedReader.readLine over a maps FileReader ----
+        // The legacy check `lock instanceof FileReader` never matched:
+        // BufferedReader.lock is a BufferedReaderLock. Walk the chain
+        // lock -> BufferedReaderLock.lock -> wrapped Reader and consult the
+        // identity set instead.
         HookUtils.hookMethod(BufferedReader.class, "readLine", chain -> {
             String line = (String) chain.proceed();
-            if (line != null && containsHookLibrary(line)) {
-                Object reader = chain.getThisObject();
-                try {
-                    Object lock = HookUtils.getObjectField(reader, "lock");
-                    if (lock instanceof FileReader) {
-                        // Skip this line (limited: we cannot always resolve the source path)
-                        XposedEntry.log("Filtered hook library from maps: "
-                            + line.substring(0, Math.min(50, line.length())));
-                        return null;
-                    }
-                } catch (Throwable ignored) {
-                }
+            if (line != null && containsHookLibrary(line)
+                    && isBufferedMapsReader(chain.getThisObject())) {
+                XposedEntry.log("Filtered hook library from buffered maps: "
+                    + line.substring(0, Math.min(50, line.length())));
+                return null;
             }
             return line;
         });
@@ -136,6 +176,112 @@ public class XposedDetectionHook {
             }
             return chain.proceed();
         });
+    }
+
+    /** Mark the FileReader under construction when its source path is maps. */
+    private static void markMapsReaderIfMaps(io.github.libxposed.api.XposedInterface.Chain chain) {
+        try {
+            List<Object> args = chain.getArgs();
+            if (args.isEmpty()) return;
+            Object arg = args.get(0);
+            String path = null;
+            if (arg instanceof String) path = (String) arg;
+            else if (arg instanceof File) path = ((File) arg).getPath();
+            if (path != null && isMapsPath(path)) {
+                MAPS_READERS.add(chain.getThisObject());
+            }
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private static boolean isMapsPath(String path) {
+        if (path == null) return false;
+        return path.contains("/proc/self/maps") || path.contains("/proc/self/task")
+            || (path.endsWith("/maps") && path.contains("/proc/"));
+    }
+
+    private static boolean isMapsReader(Object reader) {
+        if (reader == null) return false;
+        if (MAPS_READERS.contains(reader)) return true;
+        // Fallback: some runtimes keep the source path in a field.
+        String path = readStringField(reader, "path");
+        if (path == null) path = readStringField(reader, "mPath");
+        return path != null && isMapsPath(path);
+    }
+
+    /** True when a BufferedReader wraps a tracked maps FileReader. */
+    private static boolean isBufferedMapsReader(Object reader) {
+        if (reader == null) return false;
+        try {
+            Object lock = HookUtils.getObjectField(reader, "lock");      // BufferedReaderLock
+            if (lock == null) return false;
+            Object underlying = HookUtils.getObjectField(lock, "lock");  // wrapped Reader
+            return underlying != null && isMapsReader(underlying);
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private static String readStringField(Object obj, String fieldName) {
+        try {
+            Object v = HookUtils.getObjectField(obj, fieldName);
+            return v instanceof String ? (String) v : null;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    /**
+     * If the completed read came from a maps file, blank out suspicious lines
+     * inside the char buffer. Line structure (number of '\n') is preserved;
+     * matched lines become empty lines.
+     *
+     * @param result       int returned by read() (chars read, or 0/-1 at EOF)
+     * @param offArgOffset when >= 0, the buffer offset for the 1-arg read(char[])
+     *                     overload; when < 0, offset/length come from args[1..2].
+     */
+    private static void blankMapsBufferIfSuspicious(
+            io.github.libxposed.api.XposedInterface.Chain chain, Object result, int offArgOffset) {
+        try {
+            if (!isMapsReader(chain.getThisObject())) return;
+            if (!(result instanceof Integer)) return;
+            int count = (Integer) result;
+            if (count <= 0) return;
+
+            List<Object> args = chain.getArgs();
+            if (args.isEmpty() || !(args.get(0) instanceof char[])) return;
+            char[] buf = (char[]) args.get(0);
+
+            int off = 0;
+            if (offArgOffset >= 0) {
+                off = offArgOffset;
+            } else if (args.size() >= 3 && args.get(1) instanceof Integer && args.get(2) instanceof Integer) {
+                off = (Integer) args.get(1);
+                count = Math.min(count, (Integer) args.get(2));
+            }
+            if (off < 0 || count <= 0 || off + count > buf.length) return;
+
+            boolean any = false;
+            int i = off;
+            int end = off + count;
+            while (i < end) {
+                int lineStart = i;
+                while (i < end && buf[i] != '\n') i++;
+                int lineEnd = i; // exclusive
+
+                String line = new String(buf, lineStart, lineEnd - lineStart);
+                if (containsHookLibrary(line)) {
+                    for (int j = lineStart; j < lineEnd; j++) buf[j] = ' ';
+                    any = true;
+                }
+                i++; // step over the '\n'
+            }
+
+            if (any && HookConfig.VERBOSE_LOGGING) {
+                XposedEntry.log("Blanked suspicious lines in maps read buffer");
+            }
+        } catch (Throwable ignored) {
+        }
     }
 
     private static void hookStackTrace() {

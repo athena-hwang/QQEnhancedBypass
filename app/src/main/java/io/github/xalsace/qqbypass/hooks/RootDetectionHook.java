@@ -1,7 +1,11 @@
 package io.github.xalsace.qqbypass.hooks;
 
 import java.io.File;
+import java.lang.reflect.Field;
+import java.util.ArrayList;
 import java.util.List;
+
+import io.github.libxposed.api.XposedInterface.ExceptionMode;
 
 import io.github.xalsace.qqbypass.XposedEntry;
 import io.github.xalsace.qqbypass.config.HookConfig;
@@ -87,15 +91,62 @@ public class RootDetectionHook {
     }
 
     private static void hookPackageManager() {
-        // Hide root management apps from PackageManager queries
-        String[] methods = {"getPackageInfo", "getApplicationInfo", "getInstalledPackages", "getInstalledApplications"};
+        // Hide root-management apps from PackageManager queries.
+        // Single-package lookups: throw NameNotFoundException with PASSTHROUGH so
+        // the checked exception propagates (legacy beforeHookedMethod throw
+        // semantics; default PROTECTATIVE mode would swallow it).
+        // List lookups: filter the returned list in place.
+        for (String method : new String[]{"getPackageInfo", "getApplicationInfo"}) {
+            HookUtils.hookAllMethods("android.app.ApplicationPackageManager", method,
+                ExceptionMode.PASSTHROUGH, chain -> {
+                    List<Object> args = chain.getArgs();
+                    if (!args.isEmpty() && args.get(0) instanceof String
+                            && HookConfig.isRootPackage((String) args.get(0))) {
+                        XposedEntry.log("Hidden root package: " + args.get(0));
+                        throw new android.content.pm.PackageManager.NameNotFoundException(
+                            "Package not found: " + args.get(0));
+                    }
+                    return chain.proceed();
+                });
+        }
 
-        for (String method : methods) {
+        for (String method : new String[]{"getInstalledPackages", "getInstalledApplications"}) {
             HookUtils.hookAllMethods("android.app.ApplicationPackageManager", method, chain -> {
-                // Observation point; result filtering for Xposed packages happens in
-                // XposedDetectionHook. Root-app filtering is type-dependent.
-                return chain.proceed();
+                Object result = chain.proceed();
+                if (!(result instanceof List)) return result;
+
+                @SuppressWarnings("unchecked")
+                List<Object> source = (List<Object>) result;
+                List<Object> filtered = new ArrayList<>();
+                boolean changed = false;
+
+                for (Object item : source) {
+                    String pkg = publicStringField(item, "packageName");
+                    if (pkg != null && HookConfig.isRootPackage(pkg)) {
+                        changed = true;
+                        continue;
+                    }
+                    filtered.add(item);
+                }
+
+                if (changed) {
+                    XposedEntry.log("Filtered " + (source.size() - filtered.size())
+                        + " root package(s) from " + method);
+                    return filtered;
+                }
+                return result;
             });
+        }
+    }
+
+    /** Read a public String field (PackageInfo.packageName / ApplicationInfo.packageName). */
+    private static String publicStringField(Object obj, String fieldName) {
+        try {
+            Field f = obj.getClass().getField(fieldName);
+            Object v = f.get(obj);
+            return v instanceof String ? (String) v : null;
+        } catch (Throwable t) {
+            return null;
         }
     }
 

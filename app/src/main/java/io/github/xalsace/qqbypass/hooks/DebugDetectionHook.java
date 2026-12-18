@@ -19,11 +19,19 @@ public class DebugDetectionHook {
 
         XposedEntry.log("Initializing Debug Detection Bypass");
 
+        hookDebuggerConnected();
         hookTracerPidChecks();
         hookDebugProperties();
         hookApplicationInfo();
         hookEmulatorDetection();
         hookTuringDebugChecks();
+    }
+
+    private static void hookDebuggerConnected() {
+        // Universal framework check (version-independent): Debug.isDebuggerConnected().
+        // Static layer so it is active in EVERY QQ process, not just the one
+        // where the DexKit dynamic layer runs.
+        HookUtils.hookMethod(android.os.Debug.class, "isDebuggerConnected", chain -> false);
     }
 
     private static void hookTracerPidChecks() {

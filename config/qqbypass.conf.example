@@ -1,0 +1,35 @@
+# QQ Enhanced Bypass - 运行时配置(无需重新编译)
+#
+# 推送到设备(按探测顺序,第一个可读的文件生效):
+#   adb push config/qqbypass.conf.example /data/local/tmp/qqbypass.conf
+#   adb push config/qqbypass.conf.example /sdcard/Android/data/io.github.xalsace.qqbypass/files/qqbypass.conf
+#
+# 删除/改名该文件即恢复编译内置默认值。
+# 布尔值: true/1/yes/on 或 false/0/no/off;非法值保留默认。
+# 键名大小写不敏感,两侧空格自动去除。
+
+# ---- 模块开关 ----
+enable.nativehooks=true
+enable.rootbypass=true
+enable.xposedbypass=true
+enable.debugbypass=true
+enable.devicespoof=true
+enable.networkintercept=true
+enable.runtimebypass=true
+enable.qq950patch=true
+enable.qq950riskblock=true
+enable.dynamichooks=true
+enable.msfsignaturehooks=true
+enable.nativecallbacks=true
+
+# ---- 日志 ----
+verbose=true
+
+# ---- 伪造设备信息(留空/注释 = 用真机值)----
+#fake.imei=
+#fake.androidid=
+#fake.serial=
+#fake.deviceid=
+
+# ---- 追加要隐藏的 root 相关包名(逗号分隔,与内置列表合并去重)----
+#root.packages=com.example.roottools

@@ -1,6 +1,10 @@
 # QQ Enhanced Bypass
 
-# 本分支只针对9.3.50版本进行适配，如果使用其他版本，可以下载dexkit-dynamic-detection分支版本（可能会有部分bypass失效）
+# 通用型适配：本模块不再绑定单一 QQ 版本。
+# - 静态层：hook 稳定的 Android/QQ SDK 类；QQ 内部目标全部 classExists() 门控，新版本缺失的目标自动跳过并记日志
+# - 动态层：DexKit 运行时扫描 APK，定位混淆后的检测点（仅主进程，可开关），版本更新无需重新发版
+# - Native 层：ByteHook PLT hook（libc/libfekit/libturingxq/libMSFKernel/libQSec/libturingmfa）
+# QQ 9.3.50 为主要回归验证版本；其他版本由动态层兜底覆盖。
 一个全面的 QQ 环境检测绕过模块，基于对 QQ 检测机制的深度分析开发。面向研究目标 QQ 9.3.50 (com.tencent.mobileqq)。
 
 本项目经过多轮测试，已没有太大问题，如过账号还是频繁掉线，可能是账号风控，请尝试QQ会员解决（
@@ -87,9 +91,18 @@
 - `IPProcessor` / `PackageManagerProcessor` / `PropProcessor`
 - `ProcessBuilder.start()` 监控
 
-### Native 层检测（本模块无法处理）
+#### 7. DexKit 动态检测层 (Dynamic* hooks, 通用型核心)
+- **DexKitDetector**：单共享 bridge 扫描整个 APK（仅主进程构建，避免子进程内存/CPU 峰值）
+- `DynamicRootDetectionHook`：su 路径检查器 + 可疑包查询（混淆类名运行时定位）
+- `DynamicXposedDetectionHook`：ArtMethod 检测器 + /proc/self/maps 读取器 + QSec 检测器
+- `DynamicDeviceInfoHook`：IMEI/AndroidID/Serial 读取器全量映射（交叉验证审计）
+- `DynamicDebugDetectionHook`：调试检查器 + TracerPid 读取器 + 模拟器标记检查器
+- `DynamicRuntimeMonitorHook`：Runtime.exec / ProcessBuilder 调用方观察
+- 查询结果按 DEX descriptor 去重缓存；OR 语义逐 marker 查询避免 AND 过窄
 
-以下检测在 Native 层实现，需要 native hook 方案：
+### Native 层检测（ByteHook native hook 已覆盖）
+
+以下检测在 Native 层实现，已由模块内置的 JNI + ByteHook native hook 层（libnative-bypass.so）覆盖：
 
 #### libfekit.so
 - `/proc/self/maps` 扫描（lsposed, libriru, zygisk, frida）
@@ -129,7 +142,15 @@
 
 ### 配置
 
-编辑 `HookConfig.java` 自定义行为：
+**方式一（推荐，无需重新编译）**：推送 `config/qqbypass.conf.example` 为 `qqbypass.conf`：
+
+```bash
+adb push config/qqbypass.conf.example /data/local/tmp/qqbypass.conf
+```
+
+启动时按序探测 `/data/local/tmp/qqbypass.conf` → 外部存储模块目录，第一个可读文件生效；12 个模块开关、4 个伪造字段、`root.packages` 追加、`verbose` 均可运行时调整。
+
+**方式二**：编辑 `HookConfig.java` 自定义行为：
 
 ```java
 // 功能开关
@@ -151,11 +172,12 @@ public static String FAKE_SERIAL = null;
 
 ## 局限性
 
-### 1. Native 层检测无法绕过
-本模块仅处理 Java 层检测。Native 库（libfekit.so, libturingxq.so）的检测需要：
-- Frida/Dobby 等 native hook 框架
-- 内存补丁
-- 二进制修改
+### 1. Native 层检测（已基本解决）
+初版仅处理 Java 层，现由内置 ByteHook native hook 层覆盖：
+- libfekit.so：strstr 代理过滤检测关键字（仅拦截 libfekit 作为调用方，避免全局损耗）
+- libturingxq.so / libQSec.so / libturingmfa.so / libMSFKernel.so：专项 hook（ART 校验、反 hook 检测、风控上报、qimei36）
+- 签名校验（libMSFKernel/libmsfbootV2）：实验性 16 字节摘要比对伪装，`enable.msfsignaturehooks` 可关
+仍遗留：需要 inline hook（IDA 定位偏移）才能处理的深度 native 检测，超出 PLT hook 能力范围。
 
 ### 2. 服务端风控决策
 客户端绕过只是第一步，腾讯服务端会综合判断：
@@ -165,14 +187,15 @@ public static String FAKE_SERIAL = null;
 - IP/网络环境
 
 ### 3. 版本兼容性
-QQ 频繁更新，类名/方法名可能变化。本模块基于以下分析开发：
-- 分析时间：2026-08-07
-- 目标版本：QQNT
+QQ 频繁更新，类名/方法名可能变化。本模块采用三层通用策略：
+- 静态层：hook 稳定框架类；QQ 内部目标全部 `classExists()` 门控，缺失自动跳过
+- 动态层：DexKit 运行时定位混淆检测点（主进程），版本更新无需重新发版
+- 启动时记录 QQ 版本号（versionName/versionCode），便于按日志定位失效模块
 
-新版本可能需要更新 hook 目标。
+QQ 9.3.50 为主要回归验证版本；新版本发布后观察日志即可判断哪些模块需要跟进。
 
 ### 4. LSPosed 自身检测
-本模块试图隐藏 LSPosed，但 native 层检测（maps 扫描、ArtMethod 校验）仍然有效。最佳实践：
+本模块在三个层面隐藏 LSPosed：Java 层（PM/堆栈/ClassLoader 过滤）+ native 层（fopen 级 /proc/self/maps 黑名单过滤）+ 动态层（DexKit maps reader 输出过滤）；ArtMethod 校验由 native hook 与动态中和覆盖。最佳实践：
 - 使用 Zygisk 模式（相对隐蔽）
 - 配合 Shamiko 等隐藏模块
 - 考虑使用专门的 native hook 方案
@@ -239,12 +262,12 @@ lsposed, libriru, zygisk, frida, libsubstrate...
 ## 开发路线图
 
 - [x] Java 层多模块 hook 实现
-- [ ] 添加 native hook 支持（JNI 层）
-- [ ] 设备指纹一致性增强
-- [ ] 签名校验绕过（实验性）
-- [ ] 自动化测试框架
-- [ ] 版本适配检测工具
-- [ ] 配置文件支持（无需重新编译）
+- [x] Native hook 支持（JNI 层，ByteHook，含 Native↔Java 双向事件通道）
+- [x] 设备指纹一致性增强（FAKE_DEVICE_ID 独立配置 + 统一缓存回退）
+- [x] 签名校验绕过（实验性：16 字节摘要比对伪装，可配置开关）
+- [x] 自动化测试框架（JVM 单元测试 + scripts/device_test.sh 真机冒烟）
+- [x] 版本适配检测（运行时版本记录 + classExists 门控 + DexKit 动态层）
+- [x] 配置文件支持（无需重新编译：config/qqbypass.conf.example）
 
 ## 免责声明
 

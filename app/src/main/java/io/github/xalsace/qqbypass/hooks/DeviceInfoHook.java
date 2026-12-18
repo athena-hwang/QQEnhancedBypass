@@ -38,15 +38,18 @@ public class DeviceInfoHook {
 
     private static void initCachedValues() {
         cachedImei = HookConfig.FAKE_IMEI;
-        cachedDeviceId = HookConfig.FAKE_IMEI; // Same as IMEI for consistency
+        // deviceId falls back to imei for cross-path consistency unless a
+        // dedicated fake.deviceid is configured.
+        cachedDeviceId = HookConfig.FAKE_DEVICE_ID != null
+            ? HookConfig.FAKE_DEVICE_ID
+            : HookConfig.FAKE_IMEI;
         cachedSerial = HookConfig.FAKE_SERIAL;
         cachedAndroidId = HookConfig.FAKE_ANDROID_ID;
     }
 
     private static void hookTelephonyManager() {
-        String[] methods = {"getImei", "getDeviceId", "getMeid"};
-
-        for (String method : methods) {
+        // IMEI-family lookups share the imei cache.
+        for (String method : new String[]{"getImei", "getMeid"}) {
             HookUtils.hookAllMethods("android.telephony.TelephonyManager", method, chain -> {
                 Object result = chain.proceed();
                 if (cachedImei != null) {
@@ -56,6 +59,17 @@ public class DeviceInfoHook {
                 return result;
             });
         }
+
+        // getDeviceId is the legacy alias; it uses the dedicated cache which
+        // falls back to cachedImei (see initCachedValues), so a separately
+        // configured fake.deviceid stays consistent across all paths.
+        HookUtils.hookAllMethods("android.telephony.TelephonyManager", "getDeviceId", chain -> {
+            Object result = chain.proceed();
+            if (cachedDeviceId != null) {
+                return cachedDeviceId;
+            }
+            return result;
+        });
 
         HookUtils.hookAllMethods("android.telephony.TelephonyManager", "getSimSerialNumber", chain -> {
             Object result = chain.proceed();

@@ -70,6 +70,12 @@ android {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
     }
+
+    // JVM unit tests: stubbed android.jar methods return defaults instead of
+    // throwing. (HookConfig.applyProperty itself is pure Java.)
+    testOptions {
+        unitTests.returnDefaultValues = true
+    }
 }
 
 dependencies {
@@ -80,4 +86,19 @@ dependencies {
 
     // ByteHook - ByteDance PLT hook framework (prebuilt AAR with prefab for CMake)
     implementation 'com.bytedance:bytehook:1.0.2'
+
+    // DexKit - high-performance dex bytecode search. Powers the Dynamic* hooks:
+    // obfuscated detection points are located at runtime, which is what makes
+    // the module version-agnostic instead of pinned to QQ 9.3.50.
+    implementation 'org.luckypray:dexkit:2.0.0'
+
+    // Kotlin stdlib - DexKit's POM declares kotlin runtime-scoped, but javac
+    // needs it on the compile classpath to resolve kotlin.Unit/Function1 in
+    // its method signatures (same rationale as the dexkit-dynamic-detection branch).
+    implementation 'org.jetbrains.kotlin:kotlin-stdlib:1.8.22'
+
+    // JVM unit tests (pure logic: config parser etc.). The libxposed api jar is
+    // needed on the test classpath because HookConfig references XposedInterface.
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'io.github.libxposed:api:102.0.0'
 }
