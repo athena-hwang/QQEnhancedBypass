@@ -1,10 +1,5 @@
 package io.github.xalsace.qqbypass.hooks;
 
-import android.util.Log;
-
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 import io.github.xalsace.qqbypass.NativeBypass;
 import io.github.xalsace.qqbypass.XposedEntry;
@@ -14,17 +9,17 @@ import io.github.xalsace.qqbypass.utils.HookUtils;
 /**
  * Unified Hook Coordinator
  *
- * This module coordinates between Java and Native hooks to provide
- * seamless protection across both layers.
+ * Coordinates between Java and Native hooks to provide seamless protection
+ * across both layers (migrated to the modern libxposed API).
  *
- * Java Hook → If failed → Try Native Hook
- * Native Hook → Notify Java layer
+ * Java Hook -> If failed -> Try Native Hook
+ * Native Hook -> Notify Java layer
  */
 public class UnifiedHookCoordinator {
 
     private static boolean nativeLayerAvailable = false;
 
-    public static void initialize(XC_LoadPackage.LoadPackageParam lpparam) {
+    public static void initialize() {
         XposedEntry.log("=== Initializing Unified Hook Coordinator ===");
 
         // Check Native layer availability
@@ -38,7 +33,7 @@ public class UnifiedHookCoordinator {
         }
 
         // Install coordinated hooks
-        installCoordinatedHooks(lpparam);
+        installCoordinatedHooks();
     }
 
     /**
@@ -53,7 +48,7 @@ public class UnifiedHookCoordinator {
     }
 
     /**
-     * Register callbacks for Native → Java communication
+     * Register callbacks for Native -> Java communication
      */
     private static void registerNativeCallbacks() {
         // Native layer can notify Java layer through JNI
@@ -63,47 +58,45 @@ public class UnifiedHookCoordinator {
     /**
      * Install hooks with Java/Native coordination
      */
-    private static void installCoordinatedHooks(XC_LoadPackage.LoadPackageParam lpparam) {
+    private static void installCoordinatedHooks() {
         // Hook critical detection points with fallback
-        hookWithFallback(lpparam);
+        hookWithFallback();
 
         // Setup bidirectional communication
-        setupCommunicationChannel(lpparam);
+        setupCommunicationChannel();
     }
 
     /**
-     * Hook with Java → Native fallback
+     * Hook with Java -> Native fallback
      */
-    private static void hookWithFallback(XC_LoadPackage.LoadPackageParam lpparam) {
+    private static void hookWithFallback() {
         // Example: File existence check
         // Java layer hooks File.exists()
         // If it fails, Native layer hooks access()
 
         HookUtils.hookMethod(java.io.File.class, "exists",
-            new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                    java.io.File file = (java.io.File) param.thisObject;
-                    String path = file.getAbsolutePath();
+            chain -> {
+                java.io.File file = (java.io.File) chain.getThisObject();
+                String path = file.getAbsolutePath();
 
-                    // Check if this is a sensitive path
-                    if (isSensitivePath(path)) {
-                        param.setResult(false);
-                        XposedEntry.log("[Java] Blocked file check: " + path);
+                // Check if this is a sensitive path
+                if (isSensitivePath(path)) {
+                    XposedEntry.log("[Java] Blocked file check: " + path);
 
-                        // Notify Native layer (if available)
-                        if (nativeLayerAvailable) {
-                            notifyNativeLayer("file_blocked", path);
-                        }
+                    // Notify Native layer (if available)
+                    if (nativeLayerAvailable) {
+                        notifyNativeLayer("file_blocked", path);
                     }
+                    return false;
                 }
+                return chain.proceed();
             });
     }
 
     /**
      * Setup bidirectional communication
      */
-    private static void setupCommunicationChannel(XC_LoadPackage.LoadPackageParam lpparam) {
+    private static void setupCommunicationChannel() {
         // Java can query Native status
         // Native can notify Java about detections
 
@@ -171,20 +164,22 @@ public class UnifiedHookCoordinator {
     }
 
     /**
-     * 异步等待 Native 层安装完成后，报告最终保护等级。
+     * Asynchronously wait for the Native layer to finish installing, then report
+     * the final protection level.
      *
-     * Native hook 在后台线程延迟安装（约需 2-3 秒），如果同步读取会得到
-     * "Native loading (60%)" 的中间态。这里轮询等待，直到装完或超时。
+     * Native hooks are installed on a background thread with a delay (~2-3s), so
+     * reading synchronously would yield the intermediate "Native loading (60%)"
+     * state. This polls until installation completes or times out.
      */
     public static void reportFinalProtectionLevelAsync() {
         if (!nativeLayerAvailable) {
-            // 没有 Native 层，当前状态即最终状态
+            // No native layer; current state is the final state
             XposedEntry.log("=== Final Protection Level: " + getProtectionLevel() + " ===");
             return;
         }
 
         new Thread(() -> {
-            final int maxWaitMs = 10000;   // 最多等 10 秒
+            final int maxWaitMs = 10000;   // wait at most 10 seconds
             final int intervalMs = 300;
             int waited = 0;
 
@@ -203,9 +198,10 @@ public class UnifiedHookCoordinator {
                 }
             }
 
-            // 超时仍未装完
+            // Timed out without completing
             XposedEntry.log("=== Final Protection Level: " + getProtectionLevel()
                     + " (native install timed out) ===");
         }, "QQBypass-StatusReporter").start();
     }
 }
+

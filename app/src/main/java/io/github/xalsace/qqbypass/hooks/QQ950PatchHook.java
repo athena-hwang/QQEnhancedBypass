@@ -1,37 +1,25 @@
 package io.github.xalsace.qqbypass.hooks;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
-
 import io.github.xalsace.qqbypass.XposedEntry;
 import io.github.xalsace.qqbypass.config.HookConfig;
 import io.github.xalsace.qqbypass.utils.HookUtils;
 
 /**
- * QQ 9.3.50 detection/report completion hooks.
+ * QQ 9.3.50 detection/report completion hooks (modern libxposed API).
  *
- * Targets the real risk-control data sources that the legacy hooks missed
- * (the legacy onExec/process/sendSsoMsg targets either did not exist on 9.3.50
- * or were on the wrong path). Every class/method below was verified to exist by
- * directly parsing QQ 9.3.50's dex class_data (not trusting the written reports,
- * which contained several fabricated method names).
- *
- * Return types were also verified. setResult(null) is only used where the method
- * returns void (V) or an Object (never a primitive) to avoid the uncatchable
- * ClassCastException class of crash. Object-returning blocks carry an NPE caveat
- * (caller may deref null) and are grouped separately so they can be toggled.
- *
- * Everything is gated by HookConfig.ENABLE_QQ950_PATCH and classExists() so a
- * missing class can never crash module init.
+ * Targets the real risk-control data sources the legacy hooks missed. Every
+ * class/method was verified to exist in QQ 9.3.50's dex. Blocks are grouped
+ * by return-type safety: Tier 1 (void, crash-safe) and Tier 2 (Object, NPE
+ * caveat, independently toggleable). Everything is gated by classExists().
  */
 public class QQ950PatchHook {
 
-    public static void hook(XC_LoadPackage.LoadPackageParam lpparam) {
+    public static void hook() {
         if (!HookConfig.ENABLE_QQ950_PATCH) return;
 
         XposedEntry.log("Initializing QQ 9.3.50 detection-point patch");
 
-        // Tier 1: void-return, crash-safe backstops (kick + telemetry + switches)
+        // Tier 1: void-return, crash-safe backstops
         hookKickBackstop();
         hookMsfTelemetry();
         hookTuringWrapper();
@@ -45,10 +33,8 @@ public class QQ950PatchHook {
     // ==================== Tier 1: void-return, crash-safe ====================
 
     /**
-     * Kick backstop: NTKickProcessor.b(...) : void is the method that actually
-     * clears the login state on a server kick. Blocking it prevents the forced
-     * logout. NOTE: if the server has already invalidated the session token this
-     * may leave a non-functional session; kept as a backstop, observe behavior.
+     * Kick backstop: NTKickProcessor.b(...) : void clears login state on a server
+     * kick. Blocking it prevents the forced logout.
      */
     private static void hookKickBackstop() {
         final String cls = "com.tencent.mobileqq.kick.NTKickProcessor";
@@ -56,18 +42,15 @@ public class QQ950PatchHook {
             XposedEntry.log("[QQ950] NTKickProcessor not present, skip kick backstop");
             return;
         }
-        HookUtils.hookAllMethods(cls, "b", new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam p) throws Throwable {
-                p.setResult(null); // b() returns void - crash-safe
-                XposedEntry.log("[QQ950] blocked NTKickProcessor.b (kick suppressed)");
-            }
+        HookUtils.hookAllMethods(cls, "b", chain -> {
+            // b() returns void - crash-safe
+            XposedEntry.log("[QQ950] blocked NTKickProcessor.b (kick suppressed)");
+            return null;
         });
     }
 
     /**
-     * MSF telemetry: all void, pure reporting. sendAllMsg is intentionally
-     * EXCLUDED (name implies message flushing, blocking could break send/recv).
+     * MSF telemetry: all void, pure reporting. sendAllMsg is intentionally EXCLUDED.
      */
     private static void hookMsfTelemetry() {
         final String cls = "com.tencent.mobileqq.msf.core.MsfCore";
@@ -78,11 +61,8 @@ public class QQ950PatchHook {
             "tryReportMSFAlive", "tryReportSoLoadUseTxlib"
         };
         for (String m : reportMethods) {
-            HookUtils.hookAllMethods(cls, m, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam p) throws Throwable {
-                    p.setResult(null); // all void - crash-safe
-                }
+            HookUtils.hookAllMethods(cls, m, chain -> {
+                return null; // all void - crash-safe
             });
         }
     }
@@ -95,41 +75,30 @@ public class QQ950PatchHook {
         final String cls = "com.tencent.mobileqq.dt.model.TuringWrapper";
         if (!HookUtils.classExists(cls)) return;
         for (String m : new String[]{"b", "c"}) {
-            HookUtils.hookAllMethods(cls, m, new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam p) throws Throwable {
-                    p.setResult(null); // void - crash-safe
-                }
+            HookUtils.hookAllMethods(cls, m, chain -> {
+                return null; // void - crash-safe
             });
         }
     }
 
     /**
      * ChannelManager.checkMethod() : void - the Java-side entry that arms the
-     * report channel (initReport is private native, cannot be hooked directly).
+     * report channel.
      */
     private static void hookChannelReport() {
         final String cls = "com.tencent.mobileqq.channel.ChannelManager";
         if (!HookUtils.classExists(cls)) return;
-        HookUtils.hookAllMethods(cls, "checkMethod", new XC_MethodHook() {
-            @Override
-            protected void beforeHookedMethod(MethodHookParam p) throws Throwable {
-                p.setResult(null); // void - crash-safe
-                XposedEntry.log("[QQ950] blocked ChannelManager.checkMethod");
-            }
+        HookUtils.hookAllMethods(cls, "checkMethod", chain -> {
+            XposedEntry.log("[QQ950] blocked ChannelManager.checkMethod");
+            return null; // void - crash-safe
         });
     }
 
     // ============ Tier 2: object-return risk detection (NPE-caveat) ============
-    // These return Objects, so setResult(null) is TYPE-safe (no ClassCastException),
-    // but a caller that dereferences the null result without a guard could NPE.
-    // Turing SDKs generally null-check risk responses defensively. Gated so they
-    // can be disabled independently if an NPE appears in logs.
 
     /**
      * TuringRiskService.reqRiskDetectV2(...) : RiskDetectResp - the core risk
-     * detection call whose result feeds the server's cheat/anomaly judgment.
-     * Both the wxa and xq SDK variants, 3 overloads each.
+     * detection call. Both the wxa and xq SDK variants.
      */
     private static void hookTuringRiskDetect() {
         if (!HookConfig.ENABLE_QQ950_RISK_BLOCK) return;
@@ -139,12 +108,9 @@ public class QQ950PatchHook {
         };
         for (final String cls : classes) {
             if (!HookUtils.classExists(cls)) continue;
-            HookUtils.hookAllMethods(cls, "reqRiskDetectV2", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam p) throws Throwable {
-                    p.setResult(null); // RiskDetectResp (Object) - type-safe
-                    XposedEntry.log("[QQ950] blocked reqRiskDetectV2 @ " + cls);
-                }
+            HookUtils.hookAllMethods(cls, "reqRiskDetectV2", chain -> {
+                XposedEntry.log("[QQ950] blocked reqRiskDetectV2 @ " + cls);
+                return null; // RiskDetectResp (Object) - type-safe
             });
         }
     }
@@ -162,11 +128,8 @@ public class QQ950PatchHook {
         for (final String cls : classes) {
             if (!HookUtils.classExists(cls)) continue;
             for (String m : new String[]{"getTuringDID", "getTuringDIDAsync", "getTuringDIDCached"}) {
-                HookUtils.hookAllMethods(cls, m, new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam p) throws Throwable {
-                        p.setResult(null); // Object or void - type-safe
-                    }
+                HookUtils.hookAllMethods(cls, m, chain -> {
+                    return null; // Object or void - type-safe
                 });
             }
         }

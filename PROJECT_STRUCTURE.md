@@ -23,10 +23,10 @@ app/                       Android 应用模块
 └── src/main/
     ├── AndroidManifest.xml
     ├── assets/
-    │   └── xposed_init    Xposed 模块入口声明
+    │   └── java_init.list / module.prop / scope.list  (modern entry + metadata)
     ├── res/               Android 资源文件
     └── java/              Java 源码
-        └── io/github/qqenhanced/bypass/
+        └── io/github/xalsace/qqbypass/
             ├── XposedEntry.java              主入口
             ├── NativeBypass.java             JNI 桥接
             ├── config/                       配置

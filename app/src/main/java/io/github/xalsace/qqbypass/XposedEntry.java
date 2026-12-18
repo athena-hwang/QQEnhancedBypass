@@ -2,8 +2,9 @@ package io.github.xalsace.qqbypass;
 
 import android.util.Log;
 
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import io.github.libxposed.api.XposedModule;
+import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam;
+import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 
 import io.github.xalsace.qqbypass.config.HookConfig;
 import io.github.xalsace.qqbypass.hooks.*;
@@ -11,76 +12,68 @@ import io.github.xalsace.qqbypass.hooks.*;
 /**
  * QQ Enhanced Bypass - Comprehensive Detection Bypass Module
  *
- * This module provides multi-layered protection against QQ's environment detection:
- * - Java Layer: Root/Xposed/Debug detection bypass (30%)
- * - Native Layer: libc/libfekit/libturingxq hooks (70%)
+ * Migrated to the modern libxposed (LSPosed) API: the entry extends
+ * {@link XposedModule} and is declared in META-INF/xposed/java_init.list.
+ * Hooks are installed in {@link #onPackageReady(PackageReadyParam)}, once the
+ * target app's ClassLoader is available, for every QQ process.
+ *
+ * Layers:
+ * - Java Layer: Root/Xposed/Debug detection bypass
+ * - Native Layer: libc/libfekit/libturingxq hooks (JNI + ByteHook)
  * - Network reporting interception
  * - Device info spoofing with cross-validation protection
  */
-public class XposedEntry implements IXposedHookLoadPackage {
+public class XposedEntry extends XposedModule {
 
     private static final String TAG = "QQEnhancedBypass";
     private static final String TARGET_PACKAGE = "com.tencent.mobileqq";
 
+    // The process name is only exposed on ModuleLoadedParam, so capture it there
+    // and reuse it for diagnostics in onPackageReady.
+    private static String processName = "?";
+
     @Override
-    public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
-        if (!TARGET_PACKAGE.equals(lpparam.packageName)) {
+    public void onModuleLoaded(ModuleLoadedParam param) {
+        processName = param.getProcessName();
+        log("=== QQ Enhanced Bypass v3.0 (libxposed API " + getApiVersion() + ") ===");
+        log("Framework: " + getFrameworkName() + " " + getFrameworkVersion());
+        log("Process: " + processName);
+    }
+
+    @Override
+    public void onPackageReady(PackageReadyParam param) {
+        if (!TARGET_PACKAGE.equals(param.getPackageName())) {
             return;
         }
 
-        log("=== QQ Enhanced Bypass v2.0 ===");
-        log("Package: " + lpparam.packageName);
-        log("Process: " + lpparam.processName);
+        log("Package: " + param.getPackageName());
+        log("Process: " + processName);
 
-        // Initialize configuration
-        HookConfig.init(lpparam);
+        // Capture this module's XposedInterface + the app ClassLoader for the hook utils.
+        HookConfig.init(this, param.getClassLoader());
 
         try {
-            // === Initialize Unified Hook Coordinator ===
-            // This coordinates Java and Native layers seamlessly
-            UnifiedHookCoordinator.initialize(lpparam);
+            // === Initialize Unified Hook Coordinator (Java + Native) ===
+            UnifiedHookCoordinator.initialize();
 
-            // === Java Layer Hooks (30% detection coverage) ===
+            // === Java Layer Hooks ===
+            NetworkReportHook.hook();       // Layer 1: network reporting interception
+            RootDetectionHook.hook();       // Layer 2: root detection bypass
+            XposedDetectionHook.hook();     // Layer 3: xposed/hook framework detection
+            DeviceInfoHook.hook();          // Layer 4: device info consistency
+            DebugDetectionHook.hook();      // Layer 5: debug/emulator detection
+            RuntimeMonitorHook.hook();      // Layer 6: runtime monitoring bypass
+            QQ950PatchHook.hook();          // Layer 7: QQ 9.3.50 detection points
 
-            // Layer 1: Network reporting interception (highest priority)
-            NetworkReportHook.hook(lpparam);
-
-            // Layer 2: Root detection bypass
-            RootDetectionHook.hook(lpparam);
-
-            // Layer 3: Xposed/Hook framework detection mitigation
-            XposedDetectionHook.hook(lpparam);
-
-            // Layer 4: Device info consistency protection
-            DeviceInfoHook.hook(lpparam);
-
-            // Layer 5: Debug/Emulator detection bypass
-            DebugDetectionHook.hook(lpparam);
-
-            // Layer 6: Runtime monitoring bypass
-            RuntimeMonitorHook.hook(lpparam);
-
-            // Layer 7: QQ 9.3.50 detection-point completion (real risk/kick targets)
-            QQ950PatchHook.hook(lpparam);
-
-            // === Report Status ===
             log("=== Java Hooks Initialized ===");
             log("Initial Protection Level: " + UnifiedHookCoordinator.getProtectionLevel());
-            // Native 层在后台线程异步安装，稍后报告最终等级
+            // Native layer installs asynchronously; report the final level when ready.
             UnifiedHookCoordinator.reportFinalProtectionLevelAsync();
 
         } catch (Throwable t) {
             log("Error during hook initialization: " + t.getMessage());
             t.printStackTrace();
         }
-    }
-
-    /**
-     * Initialize native layer hooks (deprecated - now handled by UnifiedHookCoordinator)
-     */
-    @Deprecated
-    private void initNativeHooks() {
-        // This method is kept for compatibility but functionality moved to UnifiedHookCoordinator
     }
 
     public static void log(String message) {

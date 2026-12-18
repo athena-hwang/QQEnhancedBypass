@@ -1,28 +1,23 @@
 package io.github.xalsace.qqbypass.hooks;
 
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import java.lang.reflect.Method;
+import java.util.List;
 
 import io.github.xalsace.qqbypass.XposedEntry;
 import io.github.xalsace.qqbypass.config.HookConfig;
 import io.github.xalsace.qqbypass.utils.HookUtils;
 
 /**
- * Network Report Interception Hook
+ * Network Report Interception Hook (modern libxposed API).
  *
  * Intercepts and blocks security-related reporting to Tencent servers:
- * - trpc.o3.report.* (environment reports)
- * - trpc.o3.mobile_security.* (security checks)
- * - TuringFD risk detection
- * - Wlogin device fingerprint
+ * trpc.o3.report.*, trpc.o3.mobile_security.*, TuringFD risk detection,
+ * Wlogin device fingerprint.
  */
 public class NetworkReportHook {
 
     // Only pure telemetry/report commands. Login-critical commands
-    // (wtlogin.*, turing, DeviceTokenV3) are intentionally NOT blocked -
-    // blocking them breaks the QQ login/registration handshake and prevents
-    // entry to the main UI.
+    // (wtlogin.*, turing, DeviceTokenV3) are intentionally NOT blocked.
     private static final String[] BLOCK_COMMANDS = {
         "trpc.o3.report",
         "trpc.o3.mobile_security",
@@ -30,116 +25,92 @@ public class NetworkReportHook {
         "OidbSvc.0xd79"  // Device report
     };
 
-    public static void hook(XC_LoadPackage.LoadPackageParam lpparam) {
+    public static void hook() {
         if (!HookConfig.ENABLE_NETWORK_INTERCEPT) return;
 
         XposedEntry.log("Initializing Network Report Hook");
 
-        // Hook 1: ChannelProxyExt.sendMessage (primary intercept point)
-        hookChannelProxyExt(lpparam);
-
-        // Hook 2: MsfCore.sendSsoMsg (secondary intercept point)
-        hookMsfCore(lpparam);
-
-        // Hook 3: TuringFD risk detection
-        hookTuringFD(lpparam);
-
-        // Hook 4: Wlogin device report
-        hookWlogin(lpparam);
+        hookChannelProxyExt();
+        hookMsfCore();
+        hookTuringFD();
+        hookWlogin();
     }
 
-    private static void hookChannelProxyExt(XC_LoadPackage.LoadPackageParam lpparam) {
-        // Try multiple possible method signatures for different QQ versions
+    private static void hookChannelProxyExt() {
         String[] methodNames = {"sendMessage", "sendMessageInner", "send"};
 
         for (String methodName : methodNames) {
-            HookUtils.hookAllMethods("com.tencent.mobileqq.channel.ChannelProxyExt", methodName,
-                new XC_MethodHook() {
-                    @Override
-                    protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                        if (param.args.length < 1 || !(param.args[0] instanceof String)) return;
+            HookUtils.hookAllMethods("com.tencent.mobileqq.channel.ChannelProxyExt", methodName, chain -> {
+                List<Object> args = chain.getArgs();
+                if (args.isEmpty() || !(args.get(0) instanceof String)) return chain.proceed();
 
-                        String command = (String) param.args[0];
-                        if (shouldBlock(command)) {
-                            // Only override the return value if type-safe. setResult(null)
-                            // crashes (uncatchable ClassCastException in proceed()) when the
-                            // method returns a primitive.
-                            Class<?> returnType = ((java.lang.reflect.Method) param.method).getReturnType();
-                            if (returnType.isPrimitive() && returnType != void.class) {
-                                // Primitive return - blocking is unsafe, observe only.
-                                XposedEntry.log("ChannelProxyExt (not blocked, primitive return "
-                                    + returnType.getName() + "): " + command);
-                                return;
-                            }
-
-                            XposedEntry.log("Blocked ChannelProxyExt: " + command);
-
-                            // Inject fake response
-                            try {
-                                Object channelManager = XposedHelpers.callStaticMethod(
-                                    XposedHelpers.findClass("com.tencent.mobileqq.channel.ChannelManager",
-                                    lpparam.classLoader), "getInstance");
-
-                                XposedHelpers.callMethod(channelManager, "onNativeReceive",
-                                    command, new byte[0], 0L);
-                            } catch (Throwable t) {
-                                // Ignore if injection fails
-                            }
-
-                            param.setResult(null);
-                        }
+                String command = (String) args.get(0);
+                if (shouldBlock(command)) {
+                    // Only override the return value if type-safe. Returning null for a
+                    // primitive-returning method would trigger an unbox crash.
+                    Class<?> returnType = ((Method) chain.getExecutable()).getReturnType();
+                    if (returnType.isPrimitive() && returnType != void.class) {
+                        XposedEntry.log("ChannelProxyExt (not blocked, primitive return "
+                            + returnType.getName() + "): " + command);
+                        return chain.proceed();
                     }
-                });
+
+                    XposedEntry.log("Blocked ChannelProxyExt: " + command);
+
+                    // Inject fake response
+                    try {
+                        Object channelManager = HookUtils.callStaticMethod(
+                            HookUtils.findClass("com.tencent.mobileqq.channel.ChannelManager"), "getInstance");
+                        HookUtils.callMethod(channelManager, "onNativeReceive",
+                            command, new byte[0], 0L);
+                    } catch (Throwable t) {
+                        // Ignore if injection fails
+                    }
+
+                    return null;
+                }
+                return chain.proceed();
+            });
         }
     }
 
-    private static void hookMsfCore(XC_LoadPackage.LoadPackageParam lpparam) {
+    private static void hookMsfCore() {
         // Real path (QQ 9.3.50): com.tencent.mobileqq.msf.core.MsfCore
-        HookUtils.hookAllMethods("com.tencent.mobileqq.msf.core.MsfCore", "sendSsoMsg",
-            new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                    if (param.args.length < 1) return;
+        HookUtils.hookAllMethods("com.tencent.mobileqq.msf.core.MsfCore", "sendSsoMsg", chain -> {
+            List<Object> args = chain.getArgs();
+            if (args.isEmpty()) return chain.proceed();
 
-                    Object toServiceMsg = param.args[0];
-                    Object cmdObj = XposedHelpers.callMethod(toServiceMsg, "getServiceCmd");
-                    String command = cmdObj == null ? null : cmdObj.toString();
+            Object toServiceMsg = args.get(0);
+            Object cmdObj = HookUtils.callMethod(toServiceMsg, "getServiceCmd");
+            String command = cmdObj == null ? null : cmdObj.toString();
 
-                    if (shouldBlock(command)) {
-                        // Type-safe block: only override the return value if the hooked
-                        // method actually returns int/long/void. Setting a wrong-typed
-                        // result triggers an uncatchable ClassCastException in Xposed's
-                        // proceed() and crashes the process.
-                        Class<?> returnType = ((java.lang.reflect.Method) param.method).getReturnType();
-                        if (returnType == int.class) {
-                            int seq = 0;
-                            try {
-                                seq = (int) XposedHelpers.callMethod(toServiceMsg, "getRequestSsoSeq");
-                            } catch (Throwable ignored) { }
-                            param.setResult(seq);
-                            XposedEntry.log("Blocked MsfCore: " + command);
-                        } else if (returnType == long.class) {
-                            long seq = 0L;
-                            try {
-                                seq = ((Number) XposedHelpers.callMethod(toServiceMsg, "getRequestSsoSeq")).longValue();
-                            } catch (Throwable ignored) { }
-                            param.setResult(seq);
-                            XposedEntry.log("Blocked MsfCore: " + command);
-                        } else if (returnType == void.class) {
-                            param.setResult(null);
-                            XposedEntry.log("Blocked MsfCore: " + command);
-                        } else {
-                            // Unknown return type - observe only, do not risk a crash.
-                            XposedEntry.log("MsfCore (not blocked, return type "
-                                + returnType.getName() + "): " + command);
-                        }
-                    }
+            if (shouldBlock(command)) {
+                // Type-safe block: only override the result for int/long/void returns.
+                Class<?> returnType = ((Method) chain.getExecutable()).getReturnType();
+                if (returnType == int.class) {
+                    int seq = 0;
+                    try { seq = (int) HookUtils.callMethod(toServiceMsg, "getRequestSsoSeq"); } catch (Throwable ignored) { }
+                    XposedEntry.log("Blocked MsfCore: " + command);
+                    return seq;
+                } else if (returnType == long.class) {
+                    long seq = 0L;
+                    try { seq = ((Number) HookUtils.callMethod(toServiceMsg, "getRequestSsoSeq")).longValue(); } catch (Throwable ignored) { }
+                    XposedEntry.log("Blocked MsfCore: " + command);
+                    return seq;
+                } else if (returnType == void.class) {
+                    XposedEntry.log("Blocked MsfCore: " + command);
+                    return null;
+                } else {
+                    XposedEntry.log("MsfCore (not blocked, return type "
+                        + returnType.getName() + "): " + command);
+                    return chain.proceed();
                 }
-            });
+            }
+            return chain.proceed();
+        });
     }
 
-    private static void hookTuringFD(XC_LoadPackage.LoadPackageParam lpparam) {
-        // Block TuringFD risk detection initialization and reporting
+    private static void hookTuringFD() {
         String[] turingClasses = {
             "com.tencent.turingfd.sdk.xq.Pomegranate",
             "com.tencent.turingfd.sdk.xq.Blueberry",
@@ -147,27 +118,18 @@ public class NetworkReportHook {
         };
 
         for (String className : turingClasses) {
-            // Hook init/report methods to prevent detection
-            HookUtils.hookAllMethods(className, "a", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-                    // Block all TuringFD operations
-                    param.setResult(null);
-                }
-            });
+            // Block all TuringFD operations (void/Object returns)
+            HookUtils.hookAllMethods(className, "a", chain -> null);
         }
     }
 
-    private static void hookWlogin(XC_LoadPackage.LoadPackageParam lpparam) {
-        // Hook Wlogin device fingerprint collection
-        HookUtils.hookAllMethods("oicq.wlogin_sdk.request.w", "h",
-            new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-                    // Modify device fingerprint before sending
-                    XposedEntry.log("Intercepted Wlogin device fingerprint");
-                }
-            });
+    private static void hookWlogin() {
+        HookUtils.hookAllMethods("oicq.wlogin_sdk.request.w", "h", chain -> {
+            Object result = chain.proceed();
+            // Modify device fingerprint before sending
+            XposedEntry.log("Intercepted Wlogin device fingerprint");
+            return result;
+        });
     }
 
     private static boolean shouldBlock(String command) {

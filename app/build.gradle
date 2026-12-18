@@ -6,8 +6,8 @@ android {
     namespace 'io.github.xalsace.qqbypass'
     compileSdk 34
 
-    // 签名配置从 keystore.properties 读取（该文件已 gitignore，密钥不进版本库）。
-    // 复制 keystore.properties.example 为 keystore.properties 并填入自己的密钥即可。
+    // Signing config is read from keystore.properties (gitignored).
+    // Copy keystore.properties.example to keystore.properties and fill in your keys.
     signingConfigs {
         mySign {
             def ksPropsFile = rootProject.file("keystore.properties")
@@ -28,8 +28,8 @@ android {
         applicationId "io.github.xalsace.qqbypass"
         minSdk 26
         targetSdk 34
-        versionCode 1
-        versionName "1.0.7"
+        versionCode 2
+        versionName "2.0.0"
 
         externalNativeBuild {
             cmake {
@@ -49,7 +49,7 @@ android {
         }
     }
 
-    // 启用 prefab，让 CMake 能通过 find_package 找到 ByteHook 的预编译库
+    // Enable prefab so CMake can find ByteHook's prebuilt library via find_package
     buildFeatures {
         prefab true
     }
@@ -58,7 +58,7 @@ android {
         release {
             minifyEnabled true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            // 有 keystore.properties 才用自定义签名；缺失则回退默认，避免构建失败
+            // Use custom signing only when keystore.properties exists; else fall back to default.
             if (rootProject.file("keystore.properties").exists()) {
                 signingConfig signingConfigs.mySign
             }
@@ -66,17 +66,18 @@ android {
     }
 
     compileOptions {
-        sourceCompatibility JavaVersion.VERSION_1_8
-        targetCompatibility JavaVersion.VERSION_1_8
+        // The libxposed API is Java 17 bytecode; build with a JDK 17+ toolchain.
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
     }
 }
 
 dependencies {
     compileOnly fileTree(dir: 'libs', include: ['*.jar'])
-    // 使用官方 Xposed API 仓库
-    compileOnly 'de.robv.android.xposed:api:82:sources'
-    compileOnly 'de.robv.android.xposed:api:82'
 
-    // ByteHook - 字节跳动 PLT hook 框架（预编译 AAR，含 prefab 供 CMake 使用）
+    // Modern LSPosed (libxposed) API - provided by the framework at runtime (compileOnly).
+    compileOnly 'io.github.libxposed:api:102.0.0'
+
+    // ByteHook - ByteDance PLT hook framework (prebuilt AAR with prefab for CMake)
     implementation 'com.bytedance:bytehook:1.0.2'
 }

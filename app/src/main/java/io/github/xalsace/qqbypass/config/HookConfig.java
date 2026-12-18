@@ -1,13 +1,16 @@
 package io.github.xalsace.qqbypass.config;
 
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import io.github.libxposed.api.XposedInterface;
 
 /**
- * Central configuration for hook modules
+ * Central configuration for hook modules (modern libxposed / LSPosed API).
+ *
+ * Holds the XposedInterface of the running module entry and the target
+ * app's ClassLoader, both captured in {@code XposedEntry.onPackageReady}.
  */
 public class HookConfig {
 
-    public static XC_LoadPackage.LoadPackageParam loadPackageParam;
+    private static XposedInterface xposed;
     public static ClassLoader classLoader;
 
     // Feature toggles
@@ -29,9 +32,13 @@ public class HookConfig {
     public static String FAKE_ANDROID_ID = null;
     public static String FAKE_SERIAL = null;
 
-    public static void init(XC_LoadPackage.LoadPackageParam lpparam) {
-        loadPackageParam = lpparam;
-        classLoader = lpparam.classLoader;
+    public static void init(XposedInterface xposed, ClassLoader cl) {
+        HookConfig.xposed = xposed;
+        HookConfig.classLoader = cl;
+    }
+
+    public static XposedInterface getXposed() {
+        return xposed;
     }
 
     public static ClassLoader getClassLoader() {
