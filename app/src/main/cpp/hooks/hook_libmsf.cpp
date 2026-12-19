@@ -22,6 +22,10 @@
 
 namespace hook_libmsf {
 
+// 注意：下面两个函数体几乎相同，但【不能】合并成一个。ByteHook 以代理函数地址
+// 作为 stub 身份，BYTEHOOK_CALL_PREV 依赖每个 hook 点有独立的代理函数指针；
+// 合并会导致两个库共用一个代理、CALL_PREV 解析错乱。
+
 static int hooked_memcmp_msfkernel(const void* a, const void* b, size_t n) {
     BYTEHOOK_STACK_SCOPE();
 

@@ -16,6 +16,12 @@ static void hooked_setQimei36(JNIEnv* env, jobject thiz, jstring qimei36) {
         ? env->GetStringUTFChars(qimei36, nullptr)
         : nullptr;
 
+    // GetStringUTFChars 失败(OOM)会挂起异常，清掉以免污染后续 JNI 调用；
+    // 仍然放行原函数，保证登录/设备注册链路不受影响。
+    if (env != nullptr && qimei36 != nullptr && qimei_str == nullptr) {
+        env->ExceptionClear();
+    }
+
     LOGI("MSFKernel setQimei36 intercepted: %s", qimei_str ? qimei_str : "(null)");
 
     if (qimei_str != nullptr) {

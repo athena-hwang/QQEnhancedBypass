@@ -148,6 +148,12 @@ public class XposedDetectionHook {
     /**
      * Blank suspicious lines inside a maps FileReader char buffer while preserving
      * newline positions. Called from {@link FrameworkHotPathHook}.
+     *
+     * <p>Best-effort: a maps line split across two read() buffers, or longer
+     * than the caller's buffer, is only partially scanned here. The
+     * authoritative, line-oriented filtering is the native fopen funopen stream
+     * and the BufferedReader.readLine path; this char[] path is a redundant
+     * extra, not the primary guarantee.
      */
     static void blankMapsBuffer(Chain chain, Object result, int offArgOffset) {
         try {

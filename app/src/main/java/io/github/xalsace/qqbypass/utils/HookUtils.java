@@ -398,14 +398,33 @@ public class HookUtils {
         ctx().hook(m).setExceptionMode(mode).intercept(hooker);
     }
 
-    /** First concrete declared method with the given name, walking up to (and including) Object. */
+    /**
+     * First concrete declared method with the given name, walking up to (and
+     * including) Object. When the nearest declaring class exposes more than one
+     * concrete overload of that name, the choice is ambiguous: log a warning and
+     * return the first so callers that care can switch to the exact-signature
+     * {@code hookMethod(clazz, name, parameterTypes, hooker)} overload.
+     */
     private static Method findMethodByName(Class<?> clazz, String methodName) {
         for (Class<?> c = clazz; c != null; c = c.getSuperclass()) {
+            Method first = null;
+            int matches = 0;
             for (Method m : c.getDeclaredMethods()) {
                 if (m.getName().equals(methodName) && !Modifier.isAbstract(m.getModifiers())) {
-                    m.setAccessible(true);
-                    return m;
+                    if (first == null) {
+                        first = m;
+                        first.setAccessible(true);
+                    }
+                    matches++;
                 }
+            }
+            if (first != null) {
+                if (matches > 1) {
+                    Log.w(TAG, "Ambiguous by-name hook: " + c.getName() + "." + methodName
+                        + " has " + matches + " concrete overloads; hooking the first. "
+                        + "Use the exact-signature hookMethod(...) to disambiguate.");
+                }
+                return first;
             }
         }
         return null;

@@ -21,9 +21,10 @@ struct Keyword {
     size_t len;
 };
 
+// 与 Java 层 NetworkReportHook 保持一致：DeviceTokenV3 属于登录关键链路，
+// 不拦截(否则可能阻断设备注册/登录)。此处只拦截纯风控上报命令。
 static constexpr Keyword kRiskKeywords[] = {
     { "riskCheckWup", 12 },
-    { "DeviceTokenV3", 13 },
     { "turingRiskDetect", 16 },
 };
 

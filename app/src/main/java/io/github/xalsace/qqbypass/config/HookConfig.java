@@ -245,7 +245,7 @@ public class HookConfig {
                             }
                         }
                         if (added) {
-                            rootPackagesLower = buildLowerSet(ROOT_PACKAGES);
+                            refreshRootPackagesCache();
                         }
                     }
                 }

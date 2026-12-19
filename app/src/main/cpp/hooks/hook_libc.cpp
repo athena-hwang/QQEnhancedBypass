@@ -141,11 +141,12 @@ static int maps_stream_close(void* cookie) {
 }
 
 // 构造流式过滤 /proc/*/maps 的 FILE*（恒定 ~1 KB 内存占用，零 C++ STL 依赖）
-static FILE* build_filtered_maps(const char* path) {
+// 透传调用方原始 mode，保留 "re"(O_CLOEXEC) 等修饰符，避免过滤后的 fd 泄漏到子进程。
+static FILE* build_filtered_maps(const char* path, const char* mode) {
     ensure_real_funcs();
     if (!real_fopen || !real_fgets) return nullptr;
 
-    FILE* real = real_fopen(path, "r");
+    FILE* real = real_fopen(path, mode ? mode : "re");
     if (!real) return nullptr;
 
     auto* st = static_cast<MapsStream*>(malloc(sizeof(MapsStream)));
@@ -171,9 +172,10 @@ static FILE* fake_fopen(const char* path, const char* mode) {
     BYTEHOOK_STACK_SCOPE();
 
     if (__builtin_expect(path != nullptr && path[0] == '/' && path[1] == 'p' &&
-                         (!mode || mode[0] == 'r') && is_maps_path(path), 0)) {
+                         (!mode || (mode[0] == 'r' && strchr(mode, '+') == nullptr)) &&
+                         is_maps_path(path), 0)) {
         LOGI("Intercepted fopen: %s", path);
-        FILE* fake = build_filtered_maps(path);
+        FILE* fake = build_filtered_maps(path, mode);
         if (fake) {
             native_stats_bump("fopen");
             native_notify_java("maps_filtered", path);

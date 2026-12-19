@@ -261,22 +261,28 @@ Java_io_github_xalsace_qqbypass_NativeBypass_notifyDetectionNative(
     }
 
     const char* event_str = env->GetStringUTFChars(event, nullptr);
+    if (event_str == nullptr) {
+        // OOM: GetStringUTFChars left a pending exception. Clear it before
+        // returning to Java so later JNI calls on this thread are not poisoned.
+        env->ExceptionClear();
+        return;
+    }
     const char* data_str = (data != nullptr) ? env->GetStringUTFChars(data, nullptr) : nullptr;
-
-    if (event_str != nullptr) {
-        const char* safe_data = data_str ? data_str : "";
-        LOGI("[Java->Native] Detection event: %s, data: %s", event_str, safe_data);
-
-        if (strcmp(event_str, "file_blocked") == 0) {
-            LOGD("Java layer blocked file access: %s", safe_data);
-        } else if (strcmp(event_str, "package_hidden") == 0) {
-            LOGD("Java layer hid package: %s", safe_data);
-        }
+    if (data != nullptr && data_str == nullptr) {
+        env->ExceptionClear();
     }
 
-    if (event_str != nullptr) {
-        env->ReleaseStringUTFChars(event, event_str);
+    // event_str is non-null here (we returned early above on OOM).
+    const char* safe_data = data_str ? data_str : "";
+    LOGI("[Java->Native] Detection event: %s, data: %s", event_str, safe_data);
+
+    if (strcmp(event_str, "file_blocked") == 0) {
+        LOGD("Java layer blocked file access: %s", safe_data);
+    } else if (strcmp(event_str, "package_hidden") == 0) {
+        LOGD("Java layer hid package: %s", safe_data);
     }
+
+    env->ReleaseStringUTFChars(event, event_str);
     if (data != nullptr && data_str != nullptr) {
         env->ReleaseStringUTFChars(data, data_str);
     }
