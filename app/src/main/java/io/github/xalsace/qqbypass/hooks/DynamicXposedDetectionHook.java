@@ -5,6 +5,7 @@ import org.luckypray.dexkit.result.MethodData;
 import java.lang.reflect.Member;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import io.github.xalsace.qqbypass.XposedEntry;
 import io.github.xalsace.qqbypass.config.HookConfig;
@@ -23,25 +24,27 @@ public class DynamicXposedDetectionHook {
     public static void hook() {
         if (!HookConfig.ENABLE_XPOSED_BYPASS) return;
 
-        XposedEntry.log("Initializing DexKit-based Xposed Detection Bypass");
-
-        // Dynamic hooks: DexKit-discovered detection points
         new Thread(() -> {
-            try {
-                // Wait for the shared scan instead of a fixed sleep (the old
-                // sleep(5000) raced the scan and read an empty cache).
-                if (!DexKitDetector.awaitReady(30000)) {
-                    XposedEntry.log("DynamicXposed: DexKit not available, skipping dynamic hooks");
-                    return;
-                }
-                hookArtMethodDetectors();
-                hookMapsReaders();
-                hookQSecDetectors();
-
-            } catch (Exception e) {
-                XposedEntry.log("Dynamic Xposed detection hook failed: " + e.getMessage());
+            if (!DexKitDetector.awaitReady(30000)) {
+                XposedEntry.log("DynamicXposed: DexKit not available, skipping dynamic hooks");
+                return;
             }
+            installNow();
         }, "QQBypass-DynamicXposed").start();
+    }
+
+    /** Install dynamic Xposed hooks immediately (caller guarantees DexKitDetector is ready). */
+    public static void installNow() {
+        if (!HookConfig.ENABLE_XPOSED_BYPASS || !DexKitDetector.isReady()) return;
+
+        XposedEntry.log("Initializing DexKit-based Xposed Detection Bypass");
+        try {
+            hookArtMethodDetectors();
+            hookMapsReaders();
+            hookQSecDetectors();
+        } catch (Throwable e) {
+            XposedEntry.log("Dynamic Xposed detection hook failed: " + e.getMessage());
+        }
     }
 
     private static void hookArtMethodDetectors() {
@@ -203,20 +206,33 @@ public class DynamicXposedDetectionHook {
         }
     }
 
-    private static String filterMapsContent(String content) {
-        if (content == null) return content;
+    public static String filterMapsContent(String content) {
+        if (content == null || content.isEmpty()) return content;
 
-        StringBuilder filtered = new StringBuilder();
-        for (String line : content.split("\n")) {
-            if (!isSuspiciousMapLine(line)) {
-                filtered.append(line).append("\n");
+        boolean trailingNewline = content.endsWith("\n");
+        String[] lines = content.split("\n", -1);
+        int limit = trailingNewline ? lines.length - 1 : lines.length;
+        StringBuilder filtered = new StringBuilder(content.length());
+        boolean removed = false;
+
+        for (int i = 0; i < limit; i++) {
+            String line = lines[i];
+            if (isSuspiciousMapLine(line)) {
+                removed = true;
+            } else {
+                if (filtered.length() > 0) filtered.append('\n');
+                filtered.append(line);
             }
+        }
+        if (!removed) return content;
+        if (trailingNewline && filtered.length() > 0) {
+            filtered.append('\n');
         }
         return filtered.toString();
     }
 
     private static List<String> filterMapsList(List<String> lines) {
-        List<String> filtered = new ArrayList<>();
+        List<String> filtered = new ArrayList<>(lines.size());
         for (String line : lines) {
             if (!isSuspiciousMapLine(line)) {
                 filtered.add(line);
@@ -225,17 +241,17 @@ public class DynamicXposedDetectionHook {
         return filtered;
     }
 
-    private static boolean isSuspiciousMapLine(String line) {
+    public static boolean isSuspiciousMapLine(String line) {
         if (line == null) return false;
-        String lower = line.toLowerCase();
+        String lower = line.toLowerCase(Locale.ROOT);
 
         return lower.contains("xposed") || lower.contains("lsposed")
             || lower.contains("edxposed") || lower.contains("magisk")
             || lower.contains("zygisk") || lower.contains("riru")
             || lower.contains("frida") || lower.contains("substrate")
             || lower.contains("/data/adb") || lower.contains("shamiko")
-            // Filter our own module
-            || lower.contains("xalsace") || lower.contains("bypass")
-            || lower.contains("libnative-bypass.so");
+            // Filter our own module + native dependencies
+            || lower.contains("xalsace") || lower.contains("libnative-bypass")
+            || lower.contains("libbytehook") || lower.contains("libdexkit");
     }
 }

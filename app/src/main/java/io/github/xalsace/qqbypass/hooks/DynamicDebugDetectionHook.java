@@ -1,12 +1,10 @@
 package io.github.xalsace.qqbypass.hooks;
 
-import org.luckypray.dexkit.DexKitBridge;
-import org.luckypray.dexkit.query.FindMethod;
-import org.luckypray.dexkit.query.matchers.MethodMatcher;
 import org.luckypray.dexkit.result.MethodData;
 
 import java.lang.reflect.Member;
 import java.util.List;
+import java.util.Locale;
 
 import io.github.xalsace.qqbypass.XposedEntry;
 import io.github.xalsace.qqbypass.config.HookConfig;
@@ -27,54 +25,32 @@ public class DynamicDebugDetectionHook {
     public static void hook() {
         if (!HookConfig.ENABLE_DEBUG_BYPASS) return;
 
-        XposedEntry.log("Initializing DexKit-based Debug Detection Bypass");
-
-        // Dynamic hooks: DexKit-discovered debug/emulator checkers
         new Thread(() -> {
-            try {
-                // Wait for the single shared bridge; false in a subprocess (gated off).
-                if (!DexKitDetector.awaitReady(30000)) {
-                    XposedEntry.log("DynamicDebug: DexKit not available, skipping");
-                    return;
-                }
-                hookDebugCheckers();
-                hookEmulatorCheckers();
-
-            } catch (Exception e) {
-                XposedEntry.log("Dynamic debug detection hook failed: " + e.getMessage());
+            if (!DexKitDetector.awaitReady(30000)) {
+                XposedEntry.log("DynamicDebug: DexKit not available, skipping");
+                return;
             }
+            installNow();
         }, "QQBypass-DynamicDebug").start();
+    }
+
+    /** Install dynamic debug/emulator hooks immediately (caller guarantees DexKitDetector is ready). */
+    public static void installNow() {
+        if (!HookConfig.ENABLE_DEBUG_BYPASS || !DexKitDetector.isReady()) return;
+
+        XposedEntry.log("Initializing DexKit-based Debug Detection Bypass");
+        try {
+            hookDebugCheckers();
+            hookEmulatorCheckers();
+        } catch (Throwable e) {
+            XposedEntry.log("Dynamic debug detection hook failed: " + e.getMessage());
+        }
     }
 
     private static void hookDebugCheckers() {
         try {
-            XposedEntry.log("DynamicDebug: Searching for debug checkers...");
-
-            // Reuse the shared bridge (owned by DexKitDetector); do NOT close it here.
-            DexKitBridge bridge = DexKitDetector.getBridge();
-            if (bridge == null) {
-                XposedEntry.log("DynamicDebug: shared bridge null, skipping");
-                return;
-            }
-
-            // Find methods calling Debug.isDebuggerConnected()
-            List<MethodData> debugCheckers = bridge.findMethod(
-                FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                        .addInvoke(MethodMatcher.create()
-                            .declaredClass("android.os.Debug")
-                            .name("isDebuggerConnected"))
-                    )
-            );
-
-            // Find methods reading TracerPid from /proc/self/status.
-            // usingStrings(vararg) is AND, so keep to the single strongest marker.
-            List<MethodData> tracerPidReaders = bridge.findMethod(
-                FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                        .usingStrings("TracerPid")
-                    )
-            );
+            List<MethodData> debugCheckers = DexKitDetector.findDebugCheckers();
+            List<MethodData> tracerPidReaders = DexKitDetector.findTracerPidReaders();
 
             XposedEntry.log("DynamicDebug: Found " + debugCheckers.size() + " debug checkers");
             XposedEntry.log("DynamicDebug: Found " + tracerPidReaders.size() + " TracerPid readers");
@@ -90,28 +66,12 @@ public class DynamicDebugDetectionHook {
 
     private static void hookEmulatorCheckers() {
         try {
-            XposedEntry.log("DynamicDebug: Searching for emulator checkers...");
-
-            // Reuse the shared bridge (owned by DexKitDetector); do NOT close it here.
-            DexKitBridge bridge = DexKitDetector.getBridge();
-            if (bridge == null) {
-                XposedEntry.log("DynamicDebug: shared bridge null, skipping");
-                return;
-            }
-
-            // Find methods checking emulator markers
-            List<MethodData> emulatorCheckers = bridge.findMethod(
-                FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                        .usingStrings("goldfish", "ranchu", "qemu", "vbox", "genymotion")
-                    )
-            );
-
+            List<MethodData> emulatorCheckers = DexKitDetector.findEmulatorCheckers();
             XposedEntry.log("DynamicDebug: Found " + emulatorCheckers.size() + " emulator checkers");
 
             hookCheckerList(emulatorCheckers, "Emulator");
 
-        } catch (Exception e) {
+        } catch (Throwable e) {
             XposedEntry.log("Failed to hook emulator checkers: " + e.getMessage());
         }
     }
@@ -168,7 +128,7 @@ public class DynamicDebugDetectionHook {
 
     private static boolean isSuspiciousString(String str) {
         if (str == null || str.isEmpty()) return false;
-        String lower = str.toLowerCase();
+        String lower = str.toLowerCase(Locale.ROOT);
 
         return lower.contains("debug") || lower.contains("tracer")
             || lower.contains("goldfish") || lower.contains("qemu")

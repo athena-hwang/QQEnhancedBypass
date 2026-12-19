@@ -5,7 +5,9 @@ import android.content.pm.PackageManager;
 import org.luckypray.dexkit.result.MethodData;
 
 import java.lang.reflect.Member;
+import java.lang.reflect.Method;
 import java.util.List;
+import java.util.Locale;
 
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.xalsace.qqbypass.XposedEntry;
@@ -29,24 +31,26 @@ public class DynamicRootDetectionHook {
     public static void hook() {
         if (!HookConfig.ENABLE_ROOT_BYPASS) return;
 
-        XposedEntry.log("Initializing DexKit-based Root Detection Bypass");
-
-        // Dynamic hooks: DexKit-discovered su path checkers
         new Thread(() -> {
-            try {
-                // Wait for the shared scan instead of a fixed sleep (the old
-                // sleep(5000) raced the scan and read an empty cache).
-                if (!DexKitDetector.awaitReady(30000)) {
-                    XposedEntry.log("DynamicRoot: DexKit not available, skipping dynamic hooks");
-                    return;
-                }
-                hookSuPathCheckers();
-                hookPackageQueries();
-
-            } catch (Exception e) {
-                XposedEntry.log("Dynamic root detection hook failed: " + e.getMessage());
+            if (!DexKitDetector.awaitReady(30000)) {
+                XposedEntry.log("DynamicRoot: DexKit not available, skipping dynamic hooks");
+                return;
             }
+            installNow();
         }, "QQBypass-DynamicRoot").start();
+    }
+
+    /** Install dynamic root hooks immediately (caller guarantees DexKitDetector is ready). */
+    public static void installNow() {
+        if (!HookConfig.ENABLE_ROOT_BYPASS || !DexKitDetector.isReady()) return;
+
+        XposedEntry.log("Initializing DexKit-based Root Detection Bypass");
+        try {
+            hookSuPathCheckers();
+            hookPackageQueries();
+        } catch (Throwable e) {
+            XposedEntry.log("Dynamic root detection hook failed: " + e.getMessage());
+        }
     }
 
     private static void hookSuPathCheckers() {
@@ -112,19 +116,33 @@ public class DynamicRootDetectionHook {
                     continue;
                 }
 
-                // legacy beforeHookedMethod + throw -> PASSTHROUGH hooker that
-                // throws before proceeding (default PROTECTIVE would swallow it).
-                HookUtils.hookMember(method, ExceptionMode.PASSTHROUGH, chain -> {
-                    for (Object arg : chain.getArgs()) {
-                        if (arg instanceof String && isSuspiciousPackage((String) arg)) {
-                            throw new PackageManager.NameNotFoundException(
-                                "Package not found: " + arg);
+                // Only throw NameNotFoundException if the target method actually declares it;
+                // otherwise an undeclared checked exception can crash callers. For wrapper
+                // methods that catch NameNotFoundException internally and return boolean,
+                // let the framework-level PackageManager hook hide the package and neutralize
+                // any Boolean.TRUE return value.
+                if (declaresException(method, PackageManager.NameNotFoundException.class)) {
+                    HookUtils.hookMember(method, ExceptionMode.PASSTHROUGH, chain -> {
+                        for (Object arg : chain.getArgs()) {
+                            if (arg instanceof String && isSuspiciousPackage((String) arg)) {
+                                throw new PackageManager.NameNotFoundException(
+                                    "Package not found: " + arg);
+                            }
                         }
-                    }
-                    return chain.proceed();
-                });
+                        return chain.proceed();
+                    });
+                } else {
+                    HookUtils.hookMember(method, chain -> {
+                        Object result = chain.proceed();
+                        if (result instanceof Boolean && (Boolean) result) {
+                            XposedEntry.logVerbose("Package query neutralized: " + className);
+                            return false;
+                        }
+                        return result;
+                    });
+                }
 
-                XposedEntry.log("Hooked package query: " + className + "." + methodName);
+                XposedEntry.logVerbose("Hooked package query: " + className + "." + methodName);
 
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook package query: " + e.getMessage());
@@ -132,13 +150,20 @@ public class DynamicRootDetectionHook {
         }
     }
 
+    private static boolean declaresException(Member member, Class<? extends Throwable> exType) {
+        if (!(member instanceof Method)) return false;
+        for (Class<?> declared : ((Method) member).getExceptionTypes()) {
+            if (declared.isAssignableFrom(exType)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static boolean isSuspiciousPackage(String pkg) {
         if (pkg == null) return false;
-        String lower = pkg.toLowerCase();
-
-        return lower.contains("magisk") || lower.contains("supersu")
-            || lower.contains("superuser") || lower.contains("xposed")
-            || lower.contains("lsposed") || lower.contains("edxposed")
-            || lower.contains("kernelsu");
+        if (HookConfig.isRootPackage(pkg)) return true;
+        String lower = pkg.toLowerCase(Locale.ROOT);
+        return lower.contains("xposed") || lower.contains("lsposed") || lower.contains("edxposed");
     }
 }

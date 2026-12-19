@@ -1,32 +1,33 @@
-#include <jni.h>
+#include "hook_libturingmfa.h"
+#include "../utils/log.h"
+#include "../utils/stats.h"
+#include <bytehook.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
-#include "../utils/log.h"
-#include "bytehook.h"
 
-// libturingmfa 关键函数的原始指针
-static ssize_t (*original_send)(int, const void*, size_t, int) = nullptr;
-static ssize_t (*original_sendto)(int, const void*, size_t, int, const struct sockaddr*, socklen_t) = nullptr;
+namespace {
+
+static bool is_turingmfa_risk_payload(const void* buf, size_t len) {
+    if (!buf || len < 9) return false;
+    if (memmem(buf, len, "turingmfa", 9) != nullptr) return true;
+    if (len >= 11 && memmem(buf, len, "risk_report", 11) != nullptr) return true;
+    return false;
+}
 
 /**
  * Hook send - 拦截 turingmfa 的网络上报
  */
 static ssize_t hooked_send(int sockfd, const void* buf, size_t len, int flags) {
-    // 检查是否包含风控特征字符串
-    if (buf && len > 0) {
-        const char* data = (const char*)buf;
+    BYTEHOOK_STACK_SCOPE();
 
-        // 检测风控上报特征（根据实际抓包调整）
-        if (memmem(data, len, "turingmfa", 9) != nullptr ||
-            memmem(data, len, "risk_report", 11) != nullptr) {
-            LOGI("Blocked turingmfa send (%zu bytes)", len);
-            return len; // 假装发送成功
-        }
+    if (is_turingmfa_risk_payload(buf, len)) {
+        LOGI("Blocked turingmfa send (%zu bytes)", len);
+        native_stats_bump("risk");
+        return static_cast<ssize_t>(len); // 假装发送成功
     }
 
-    if (!original_send) return (ssize_t)len; // hook installed but original missing: don't crash
-    return original_send(sockfd, buf, len, flags);
+    return BYTEHOOK_CALL_PREV(hooked_send, sockfd, buf, len, flags);
 }
 
 /**
@@ -34,19 +35,18 @@ static ssize_t hooked_send(int sockfd, const void* buf, size_t len, int flags) {
  */
 static ssize_t hooked_sendto(int sockfd, const void* buf, size_t len, int flags,
                              const struct sockaddr* dest_addr, socklen_t addrlen) {
-    if (buf && len > 0) {
-        const char* data = (const char*)buf;
+    BYTEHOOK_STACK_SCOPE();
 
-        if (memmem(data, len, "turingmfa", 9) != nullptr ||
-            memmem(data, len, "risk_report", 11) != nullptr) {
-            LOGI("Blocked turingmfa sendto (%zu bytes)", len);
-            return len;
-        }
+    if (is_turingmfa_risk_payload(buf, len)) {
+        LOGI("Blocked turingmfa sendto (%zu bytes)", len);
+        native_stats_bump("risk");
+        return static_cast<ssize_t>(len);
     }
 
-    if (!original_sendto) return (ssize_t)len;
-    return original_sendto(sockfd, buf, len, flags, dest_addr, addrlen);
+    return BYTEHOOK_CALL_PREV(hooked_sendto, sockfd, buf, len, flags, dest_addr, addrlen);
 }
+
+} // namespace
 
 /**
  * 安装 libturingmfa 的 hook
@@ -54,14 +54,14 @@ static ssize_t hooked_sendto(int sockfd, const void* buf, size_t len, int flags,
 void install_turingmfa_hooks() {
     LOGI("Installing libturingmfa hooks (ByteHook)...");
 
-    // Hook send
+    // Hook send (AUTOMATIC mode uses BYTEHOOK_STACK_SCOPE + BYTEHOOK_CALL_PREV)
     bytehook_stub_t stub = bytehook_hook_single(
         "libturingmfa.so",
         nullptr,
         "send",
-        (void*)hooked_send,
+        reinterpret_cast<void*>(hooked_send),
         nullptr,
-        (void**)&original_send
+        nullptr
     );
     if (stub == nullptr) {
         LOGE("Failed to hook libturingmfa send");
@@ -72,9 +72,9 @@ void install_turingmfa_hooks() {
         "libturingmfa.so",
         nullptr,
         "sendto",
-        (void*)hooked_sendto,
+        reinterpret_cast<void*>(hooked_sendto),
         nullptr,
-        (void**)&original_sendto
+        nullptr
     );
     if (stub == nullptr) {
         LOGE("Failed to hook libturingmfa sendto");

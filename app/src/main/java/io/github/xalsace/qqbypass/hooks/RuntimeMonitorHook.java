@@ -33,12 +33,12 @@ public class RuntimeMonitorHook {
         // RuntimeMonitor has exec (overloads) + execute. exec() delegates to
         // Runtime.exec (already hooked at framework level), so we OBSERVE only.
         HookUtils.hookAllMethods("com.tencent.qmethod.pandoraex.monitor.RuntimeMonitor", "exec", chain -> {
-            logCommandArgs("RuntimeMonitor.exec", chain.getArgs().toArray());
+            logCommandArgs("RuntimeMonitor.exec", chain.getArgs());
             return chain.proceed();
         });
 
         HookUtils.hookAllMethods("com.tencent.qmethod.pandoraex.monitor.RuntimeMonitor", "execute", chain -> {
-            logCommandArgs("RuntimeMonitor.execute", chain.getArgs().toArray());
+            logCommandArgs("RuntimeMonitor.execute", chain.getArgs());
             return chain.proceed();
         });
     }
@@ -54,24 +54,19 @@ public class RuntimeMonitorHook {
         for (String processor : processors) {
             final String shortName = processor.substring(processor.lastIndexOf('$') + 1);
             HookUtils.hookAllMethods(processor, "transform", chain -> {
-                logCommandArgs(shortName + ".transform", chain.getArgs().toArray());
+                logCommandArgs(shortName + ".transform", chain.getArgs());
                 return chain.proceed();
             });
         }
     }
 
-    private static void logCommandArgs(String tag, Object[] args) {
-        if (args == null) return;
+    private static void logCommandArgs(String tag, List<Object> args) {
+        if (args == null || args.isEmpty()) return;
         for (Object arg : args) {
             if (arg == null) continue;
-            String s;
-            if (arg instanceof String[]) {
-                s = java.util.Arrays.toString((String[]) arg);
-            } else {
-                s = arg.toString();
-            }
+            String s = HookUtils.extractCommandString(arg);
             if (isMonitoredCommand(s)) {
-                XposedEntry.log(tag + " observed monitored command: " + s);
+                XposedEntry.logVerbose(tag + " observed monitored command: " + s);
             }
         }
     }
@@ -85,47 +80,16 @@ public class RuntimeMonitorHook {
             List<String> command = pb.command();
             if (command == null || command.isEmpty()) return chain.proceed();
 
-            String joined = joinCommand(command);
+            String joined = HookUtils.extractCommandString(command);
 
-            if (isRootProbe(joined)) {
+            if (HookUtils.isRootProbeCommand(joined)) {
                 pb.command("/system/bin/sh", "-c", "exit 1");
                 XposedEntry.log("Neutralized ProcessBuilder root probe: " + joined);
             } else if (isMonitoredCommand(joined)) {
-                XposedEntry.log("ProcessBuilder command intercepted: " + joined);
+                XposedEntry.logVerbose("ProcessBuilder command intercepted: " + joined);
             }
             return chain.proceed();
         });
-    }
-
-    private static String joinCommand(List<String> command) {
-        StringBuilder sb = new StringBuilder();
-        for (String part : command) {
-            if (part == null) continue;
-            if (sb.length() > 0) sb.append(' ');
-            sb.append(part);
-        }
-        return sb.toString();
-    }
-
-    /**
-     * Unambiguous root / root-manager probes that are safe to neutralize.
-     */
-    private static boolean isRootProbe(String joined) {
-        if (joined == null) return false;
-        String s = joined.toLowerCase();
-        if (s.contains("magisk") || s.contains("supersu") || s.contains("superuser")
-                || s.contains("busybox") || s.contains("ksud")
-                || s.contains("which su") || s.contains("type su") || s.contains("command -v su")
-                || s.contains("/system/bin/su") || s.contains("/system/xbin/su")
-                || s.contains("/sbin/su") || s.contains("/su/bin")
-                || s.contains("/data/local/su")) {
-            return true;
-        }
-        // standalone "su" token (matches `su`, `type su`, `sh -c su`; not `sudo`)
-        for (String tok : s.split("\\s+")) {
-            if (tok.equals("su")) return true;
-        }
-        return false;
     }
 
     private static boolean isMonitoredCommand(String command) {

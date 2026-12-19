@@ -1,72 +1,107 @@
-#include <jni.h>
-#include <dlfcn.h>
-#include <string>
+#include "hook_libqsec.h"
 #include "../utils/log.h"
-#include "bytehook.h"
+#include <bytehook.h>
+#include <ctype.h>
+#include <dlfcn.h>
+#include <string.h>
 
-// QSec 反 hook 检测函数的原始指针
-static void* (*original_dlopen)(const char*, int) = nullptr;
-static void* (*original_dlsym)(void*, const char*) = nullptr;
-static int (*original_dladdr)(const void*, Dl_info*) = nullptr;
+namespace {
+
+#if defined(__LP64__)
+static constexpr const char* kFakeLibcPath = "/system/lib64/libc.so";
+#else
+static constexpr const char* kFakeLibcPath = "/system/lib/libc.so";
+#endif
+
+static bool contains_icase(const char* haystack, const char* needle) {
+    if (!haystack || !needle || !*needle) return false;
+    const unsigned char first = static_cast<unsigned char>(tolower(static_cast<unsigned char>(*needle)));
+    for (const char* p = haystack; *p; ++p) {
+        if (static_cast<unsigned char>(tolower(static_cast<unsigned char>(*p))) == first) {
+            const char* h = p + 1;
+            const char* n = needle + 1;
+            while (*h && *n &&
+                   tolower(static_cast<unsigned char>(*h)) ==
+                   tolower(static_cast<unsigned char>(*n))) {
+                ++h;
+                ++n;
+            }
+            if (!*n) return true;
+        }
+    }
+    return false;
+}
+
+static bool is_hook_lib_name(const char* name) {
+    if (!name) return false;
+    static constexpr const char* kMarkers[] = {
+        "bytehook", "xposed", "lsposed", "substrate", "frida",
+        "riru", "zygisk", "native-bypass", "libdexkit", "xalsace",
+        nullptr
+    };
+    for (int i = 0; kMarkers[i]; ++i) {
+        if (contains_icase(name, kMarkers[i])) return true;
+    }
+    return false;
+}
+
+static bool is_hook_symbol_name(const char* symbol) {
+    if (!symbol) return false;
+    static constexpr const char* kMarkers[] = {
+        "bytehook", "xposed", "lsposed", "substrate", "frida",
+        "inlinehook", "xhook", "sandhook", "native_bypass",
+        nullptr
+    };
+    for (int i = 0; kMarkers[i]; ++i) {
+        if (contains_icase(symbol, kMarkers[i])) return true;
+    }
+    return false;
+}
 
 /**
  * Hook dlopen - 防止 QSec 检测 ByteHook 等 hook 框架
  */
 static void* hooked_dlopen(const char* filename, int flag) {
-    if (filename) {
-        std::string name(filename);
-        // 拦截对 hook 框架的检测
-        if (name.find("bytehook") != std::string::npos ||
-            name.find("xposed") != std::string::npos ||
-            name.find("substrate") != std::string::npos) {
-            LOGI("QSec dlopen blocked: %s", filename);
-            return nullptr;
-        }
+    BYTEHOOK_STACK_SCOPE();
+
+    if (filename && is_hook_lib_name(filename)) {
+        LOGI("QSec dlopen blocked: %s", filename);
+        return nullptr;
     }
-    if (!original_dlopen) return nullptr;
-    return original_dlopen(filename, flag);
+    return BYTEHOOK_CALL_PREV(hooked_dlopen, filename, flag);
 }
 
 /**
  * Hook dlsym - 防止符号表扫描检测
  */
 static void* hooked_dlsym(void* handle, const char* symbol) {
-    if (symbol) {
-        std::string sym(symbol);
-        // 拦截对 hook 相关符号的查询
-        if (sym.find("bytehook") != std::string::npos ||
-            sym.find("xposed") != std::string::npos ||
-            sym.find("hook") != std::string::npos) {
-            LOGI("QSec dlsym blocked: %s", symbol);
-            return nullptr;
-        }
+    BYTEHOOK_STACK_SCOPE();
+
+    if (symbol && is_hook_symbol_name(symbol)) {
+        LOGI("QSec dlsym blocked: %s", symbol);
+        return nullptr;
     }
-    if (!original_dlsym) return nullptr;
-    return original_dlsym(handle, symbol);
+    return BYTEHOOK_CALL_PREV(hooked_dlsym, handle, symbol);
 }
 
 /**
  * Hook dladdr - 防止地址反查检测 hook 框架
  */
 static int hooked_dladdr(const void* addr, Dl_info* info) {
-    if (!original_dladdr) return 0;
-    int ret = original_dladdr(addr, info);
+    BYTEHOOK_STACK_SCOPE();
 
-    if (ret != 0 && info && info->dli_fname) {
-        std::string fname(info->dli_fname);
-        // 如果查到的是 hook 框架，伪装成系统库
-        if (fname.find("bytehook") != std::string::npos ||
-            fname.find("xposed") != std::string::npos) {
-            LOGI("QSec dladdr spoofed: %s -> libc.so", info->dli_fname);
-            info->dli_fname = "/system/lib64/libc.so";
-            info->dli_fbase = nullptr;
-            info->dli_sname = nullptr;
-            info->dli_saddr = nullptr;
-        }
+    int ret = BYTEHOOK_CALL_PREV(hooked_dladdr, addr, info);
+    if (ret != 0 && info && info->dli_fname && is_hook_lib_name(info->dli_fname)) {
+        LOGI("QSec dladdr spoofed: %s -> %s", info->dli_fname, kFakeLibcPath);
+        info->dli_fname = kFakeLibcPath;
+        info->dli_fbase = nullptr;
+        info->dli_sname = nullptr;
+        info->dli_saddr = nullptr;
     }
-
     return ret;
 }
+
+} // namespace
 
 /**
  * 安装 libQSec 的 hook
@@ -74,14 +109,14 @@ static int hooked_dladdr(const void* addr, Dl_info* info) {
 void install_qsec_hooks() {
     LOGI("Installing libQSec hooks (ByteHook)...");
 
-    // Hook dlopen
+    // Hook dlopen (AUTOMATIC mode uses BYTEHOOK_STACK_SCOPE + BYTEHOOK_CALL_PREV)
     bytehook_stub_t stub = bytehook_hook_single(
         "libQSec.so",
         nullptr,
         "dlopen",
-        (void*)hooked_dlopen,
+        reinterpret_cast<void*>(hooked_dlopen),
         nullptr,
-        (void**)&original_dlopen
+        nullptr
     );
     if (stub == nullptr) {
         LOGE("Failed to hook libQSec dlopen");
@@ -92,9 +127,9 @@ void install_qsec_hooks() {
         "libQSec.so",
         nullptr,
         "dlsym",
-        (void*)hooked_dlsym,
+        reinterpret_cast<void*>(hooked_dlsym),
         nullptr,
-        (void**)&original_dlsym
+        nullptr
     );
     if (stub == nullptr) {
         LOGE("Failed to hook libQSec dlsym");
@@ -105,9 +140,9 @@ void install_qsec_hooks() {
         "libQSec.so",
         nullptr,
         "dladdr",
-        (void*)hooked_dladdr,
+        reinterpret_cast<void*>(hooked_dladdr),
         nullptr,
-        (void**)&original_dladdr
+        nullptr
     );
     if (stub == nullptr) {
         LOGE("Failed to hook libQSec dladdr");

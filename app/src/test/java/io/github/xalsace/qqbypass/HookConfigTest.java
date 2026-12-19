@@ -93,8 +93,8 @@ public class HookConfigTest {
     public void rootPackagesAppendedAndDeduped() {
         int before = HookConfig.ROOT_PACKAGES.size();
         assertTrue(HookConfig.applyProperty(
-            "root.packages", "com.example.root, com.topjohnwu.magisk ,com.other.su"));
-        assertEquals(before + 2, HookConfig.ROOT_PACKAGES.size()); // magisk already default
+            "root.packages", "com.example.root, COM.TOPJOHNWU.MAGISK ,com.other.su"));
+        assertEquals(before + 2, HookConfig.ROOT_PACKAGES.size()); // magisk already default (case-insensitive)
         assertTrue(HookConfig.ROOT_PACKAGES.contains("com.example.root"));
         assertTrue(HookConfig.ROOT_PACKAGES.contains("com.other.su"));
     }
@@ -108,9 +108,10 @@ public class HookConfigTest {
     @Test
     public void isRootPackageMatching() {
         assertTrue(HookConfig.isRootPackage("com.topjohnwu.magisk"));
-        assertTrue(HookConfig.isRootPackage("COM.TOPJOHNU.MAGISK"));
+        assertTrue(HookConfig.isRootPackage("COM.TOPJOHNWU.MAGISK"));
         assertTrue(HookConfig.isRootPackage("com.random.magisk.manager")); // contains heuristic
         assertTrue(HookConfig.isRootPackage("eu.chainfire.supersu.pro"));
+        assertTrue(HookConfig.isRootPackage("COM.NOSHUFOU.ANDROID.SU")); // exact list match, case-insensitive
         assertFalse(HookConfig.isRootPackage("com.tencent.mobileqq"));
         assertFalse(HookConfig.isRootPackage(null));
     }
@@ -120,5 +121,18 @@ public class HookConfigTest {
         HookConfig.VERBOSE_LOGGING = true;
         assertTrue(HookConfig.applyProperty("verbose.logging", "off"));
         assertFalse(HookConfig.VERBOSE_LOGGING);
+    }
+
+    @Test
+    public void nativeHooksToggleWorks() {
+        boolean origNative = HookConfig.ENABLE_NATIVE_HOOKS;
+        try {
+            assertTrue(HookConfig.applyProperty("enable.nativehooks", "false"));
+            assertFalse(HookConfig.ENABLE_NATIVE_HOOKS);
+            assertTrue(HookConfig.applyProperty("enable.nativehooks", "true"));
+            assertTrue(HookConfig.ENABLE_NATIVE_HOOKS);
+        } finally {
+            HookConfig.ENABLE_NATIVE_HOOKS = origNative;
+        }
     }
 }

@@ -3,9 +3,16 @@ package io.github.xalsace.qqbypass.hooks;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
+import java.util.WeakHashMap;
+import java.util.regex.Pattern;
 
+import io.github.libxposed.api.XposedInterface.Chain;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 
 import io.github.xalsace.qqbypass.XposedEntry;
@@ -27,6 +34,7 @@ public class XposedDetectionHook {
         "com.topjohnwu.magisk"
     };
 
+    // Pre-lowercased patterns for fast matching without per-call toLowerCase() allocations.
     private static final String[] HOOK_LIBRARY_PATTERNS = {
         "lsposed",
         "xposed",
@@ -34,18 +42,24 @@ public class XposedDetectionHook {
         "zygisk",
         "edxposed",
         "libsubstrate",
-        "libAndroidCydia",
-        "libDalvikLoader"
+        "libandroidcydia",
+        "libdalvikloader",
+        "libnative-bypass",
+        "libbytehook",
+        "libdexkit",
+        "xalsace"
     };
 
+    private static final Pattern XPOSED_CLASSLOADER_PATTERN =
+        Pattern.compile("(?i)(lsposed|xposed)");
+
     /**
-     * FileReader instances constructed for a maps file (identity-tracked via the
-     * constructor hooks below). FileReader does not reliably expose its source
-     * path as a field, so we record the mapping when the reader is built.
+     * FileReader instances constructed for a maps file.
+     * Uses WeakHashMap (FileReader inherits Object identity equals/hashCode)
+     * so closed readers are garbage-collected instead of leaking forever.
      */
-    private static final java.util.Set<Object> MAPS_READERS =
-        java.util.Collections.synchronizedSet(
-            java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>()));
+    private static final Set<Object> MAPS_READERS =
+        Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
     public static void hook() {
         if (!HookConfig.ENABLE_XPOSED_BYPASS) return;
@@ -88,24 +102,39 @@ public class XposedDetectionHook {
                 return chain.proceed();
             });
 
-        HookUtils.hookAllMethods("android.app.ApplicationPackageManager", "getInstalledPackages",
-            chain -> {
-                Object result = chain.proceed();
-                if (result != null) {
+        for (String method : new String[]{"getInstalledPackages", "getInstalledApplications"}) {
+            HookUtils.hookAllMethods("android.app.ApplicationPackageManager", method,
+                chain -> {
+                    Object result = chain.proceed();
+                    if (!(result instanceof List)) return result;
+
                     @SuppressWarnings("unchecked")
                     List<Object> packages = (List<Object>) result;
-                    List<Object> filtered = new ArrayList<>();
+                    List<Object> filtered = new ArrayList<>(packages.size());
+                    boolean changed = false;
 
                     for (Object pkg : packages) {
-                        String pkgName = (String) HookUtils.getObjectField(pkg, "packageName");
-                        if (!isXposedPackage(pkgName)) {
-                            filtered.add(pkg);
+                        String pkgName = readPublicPackageName(pkg);
+                        if (pkgName != null && isXposedPackage(pkgName)) {
+                            changed = true;
+                            continue;
                         }
+                        filtered.add(pkg);
                     }
-                    return filtered;
-                }
-                return result;
-            });
+                    return changed ? filtered : result;
+                });
+        }
+    }
+
+    private static String readPublicPackageName(Object obj) {
+        if (obj == null) return null;
+        try {
+            Field f = obj.getClass().getField("packageName");
+            Object v = f.get(obj);
+            return v instanceof String ? (String) v : null;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     private static void hookProcMapsReading() {
@@ -120,18 +149,6 @@ public class XposedDetectionHook {
             markMapsReaderIfMaps(chain);
             chain.proceed();
             return null;
-        });
-
-        // ---- FileReader.readLine: real per-line filter for maps content ----
-        HookUtils.hookMethod(FileReader.class, "readLine", chain -> {
-            String line = (String) chain.proceed();
-            if (line == null) return null;
-            if (isMapsReader(chain.getThisObject()) && containsHookLibrary(line)) {
-                XposedEntry.log("Filtered hook library from maps: "
-                    + line.substring(0, Math.min(50, line.length())));
-                return null; // skip this line
-            }
-            return line;
         });
 
         // ---- FileReader.read(char[]): blank suspicious lines in the buffer ----
@@ -150,36 +167,45 @@ public class XposedDetectionHook {
             });
 
         // ---- BufferedReader.readLine over a maps FileReader ----
-        // The legacy check `lock instanceof FileReader` never matched:
-        // BufferedReader.lock is a BufferedReaderLock. Walk the chain
-        // lock -> BufferedReaderLock.lock -> wrapped Reader and consult the
-        // identity set instead.
-        HookUtils.hookMethod(BufferedReader.class, "readLine", chain -> {
+        // Loop past matching lines rather than returning null (which signals EOF
+        // and prematurely truncates reading of /proc/self/maps).
+        HookUtils.hookMethod(BufferedReader.class, "readLine", new Class<?>[0], chain -> {
             String line = (String) chain.proceed();
-            if (line != null && containsHookLibrary(line)
-                    && isBufferedMapsReader(chain.getThisObject())) {
-                XposedEntry.log("Filtered hook library from buffered maps: "
+            if (line == null || !isBufferedMapsReader(chain.getThisObject())) {
+                return line;
+            }
+            int skipped = 0;
+            while (line != null && containsHookLibrary(line) && skipped < 4096) {
+                XposedEntry.logVerbose("Filtered hook library from buffered maps: "
                     + line.substring(0, Math.min(50, line.length())));
-                return null;
+                skipped++;
+                line = (String) chain.proceed();
             }
             return line;
         });
 
-        // File.exists for LSPosed artifacts
+        // File.exists for LSPosed/Xposed artifacts
         HookUtils.hookMethod(File.class, "exists", chain -> {
-            File file = (File) chain.getThisObject();
-            String path = file.getAbsolutePath();
+            Object self = chain.getThisObject();
+            if (self instanceof File) {
+                File file = (File) self;
+                String path = file.getPath();
+                if (!path.startsWith("/")) {
+                    path = file.getAbsolutePath();
+                }
 
-            if (isXposedArtifact(path)) {
-                XposedEntry.log("Hidden Xposed artifact: " + path);
-                return false;
+                if (isXposedArtifact(path)) {
+                    XposedEntry.logVerbose("Hidden Xposed artifact: " + path);
+                    UnifiedHookCoordinator.notifyNativeLayer("file_blocked", path);
+                    return false;
+                }
             }
             return chain.proceed();
         });
     }
 
     /** Mark the FileReader under construction when its source path is maps. */
-    private static void markMapsReaderIfMaps(io.github.libxposed.api.XposedInterface.Chain chain) {
+    private static void markMapsReaderIfMaps(Chain chain) {
         try {
             List<Object> args = chain.getArgs();
             if (args.isEmpty()) return;
@@ -213,9 +239,16 @@ public class XposedDetectionHook {
     private static boolean isBufferedMapsReader(Object reader) {
         if (reader == null) return false;
         try {
-            Object lock = HookUtils.getObjectField(reader, "lock");      // BufferedReaderLock
+            // Standard OpenJDK / Android ART BufferedReader stores wrapped Reader in field `in`.
+            Object in = HookUtils.getObjectField(reader, "in");
+            if (in != null && isMapsReader(in)) return true;
+        } catch (Throwable ignored) {
+        }
+        try {
+            Object lock = HookUtils.getObjectField(reader, "lock");
             if (lock == null) return false;
-            Object underlying = HookUtils.getObjectField(lock, "lock");  // wrapped Reader
+            if (isMapsReader(lock)) return true;
+            Object underlying = HookUtils.getObjectField(lock, "lock");
             return underlying != null && isMapsReader(underlying);
         } catch (Throwable t) {
             return false;
@@ -290,12 +323,14 @@ public class XposedDetectionHook {
             StackTraceElement[] original = (StackTraceElement[]) chain.proceed();
             if (original == null) return null;
 
-            List<StackTraceElement> filtered = new ArrayList<>();
+            List<StackTraceElement> filtered = new ArrayList<>(original.length);
             for (StackTraceElement element : original) {
-                String className = element.getClassName();
+                String className = element.getClassName().toLowerCase(Locale.ROOT);
                 if (!className.contains("xposed") &&
                     !className.contains("lsposed") &&
-                    !className.contains("edxposed")) {
+                    !className.contains("edxposed") &&
+                    !className.contains("xalsace") &&
+                    !className.contains("qqbypass")) {
                     filtered.add(element);
                 }
             }
@@ -311,9 +346,11 @@ public class XposedDetectionHook {
         // Some apps check the ClassLoader chain for Xposed
         HookUtils.hookMethod(ClassLoader.class, "toString", chain -> {
             String result = (String) chain.proceed();
-            if (result != null && (result.contains("xposed") || result.contains("lsposed"))) {
-                result = result.replaceAll("(?i)xposed", "dalvik")
-                               .replaceAll("(?i)lsposed", "dalvik");
+            if (result != null) {
+                String lower = result.toLowerCase(Locale.ROOT);
+                if (lower.contains("xposed") || lower.contains("lsposed")) {
+                    result = XPOSED_CLASSLOADER_PATTERN.matcher(result).replaceAll("dalvik");
+                }
             }
             return result;
         });
@@ -322,18 +359,18 @@ public class XposedDetectionHook {
     private static boolean isXposedPackage(String packageName) {
         if (packageName == null) return false;
         for (String xposedPkg : XPOSED_PACKAGES) {
-            if (packageName.equals(xposedPkg)) {
+            if (packageName.equalsIgnoreCase(xposedPkg)) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean containsHookLibrary(String line) {
+    static boolean containsHookLibrary(String line) {
         if (line == null) return false;
-        String lowerLine = line.toLowerCase();
+        String lowerLine = line.toLowerCase(Locale.ROOT);
         for (String pattern : HOOK_LIBRARY_PATTERNS) {
-            if (lowerLine.contains(pattern.toLowerCase())) {
+            if (lowerLine.contains(pattern)) {
                 return true;
             }
         }
@@ -342,6 +379,7 @@ public class XposedDetectionHook {
 
     private static boolean isXposedArtifact(String path) {
         return path != null && (
+            path.contains("/data/adb/lsposed") ||
             path.contains("/data/user_de/0/org.lsposed.manager") ||
             path.contains("/data/user/0/org.lsposed.manager") ||
             path.contains("/data/data/de.robv.android.xposed.installer") ||

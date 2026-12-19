@@ -1,35 +1,39 @@
 package io.github.xalsace.qqbypass.hooks;
 
+import java.util.concurrent.atomic.AtomicInteger;
 
 import io.github.xalsace.qqbypass.NativeBypass;
 import io.github.xalsace.qqbypass.XposedEntry;
 import io.github.xalsace.qqbypass.config.HookConfig;
-import io.github.xalsace.qqbypass.utils.HookUtils;
 
 /**
- * Unified Hook Coordinator
+ * Unified Hook Coordinator.
  *
- * Coordinates between Java and Native hooks to provide seamless protection
- * across both layers (migrated to the modern libxposed API).
- *
- * Java Hook -> If failed -> Try Native Hook
- * Native Hook -> Notify Java layer
+ * Coordinates between Java and Native hooks:
+ * - Respects {@link HookConfig#ENABLE_NATIVE_HOOKS} before loading native libraries.
+ * - Manages the bidirectional Java <-> Native event channel.
+ * - Reports final protection level once asynchronous native installation settles.
  */
 public class UnifiedHookCoordinator {
 
-    private static boolean nativeLayerAvailable = false;
+    private static volatile boolean nativeLayerAvailable = false;
 
     /** True once the Native -> Java JNI callback channel was registered. */
     private static volatile boolean nativeCallbacksRegistered = false;
 
     /** Count of events the Native layer reported to Java. */
-    private static final java.util.concurrent.atomic.AtomicInteger nativeEventCount =
-        new java.util.concurrent.atomic.AtomicInteger();
+    private static final AtomicInteger nativeEventCount = new AtomicInteger();
 
     public static void initialize() {
         XposedEntry.log("=== Initializing Unified Hook Coordinator ===");
 
-        // Check Native layer availability
+        if (!HookConfig.ENABLE_NATIVE_HOOKS) {
+            nativeLayerAvailable = false;
+            XposedEntry.log("Native layer disabled by config - Java only (30%)");
+            return;
+        }
+
+        // Check Native layer availability (triggers NativeBypass static init only when enabled).
         nativeLayerAvailable = NativeBypass.isLibraryLoaded();
 
         if (nativeLayerAvailable) {
@@ -38,34 +42,21 @@ public class UnifiedHookCoordinator {
         } else {
             XposedEntry.log("Native layer unavailable - Java only (30%)");
         }
-
-        // Install coordinated hooks
-        installCoordinatedHooks();
     }
 
-    /**
-     * Initialize Native integration
-     */
     private static void initNativeIntegration() {
         // Feature flags must be set BEFORE init: the native layer reads them
         // while spawning its install thread.
         NativeBypass.setSignatureHookEnabled(HookConfig.ENABLE_MSF_SIGNATURE_HOOKS);
 
-        // Initialize Native hooks
-        NativeBypass.initNativeHooks();
-
-        // Register callback from Native layer
+        // Register callback channel before starting native hooks so early events are captured.
         registerNativeCallbacks();
+
+        // Initialize Native hooks asynchronously.
+        NativeBypass.initNativeHooks();
     }
 
-    /**
-     * Register callbacks for Native -> Java communication
-     */
     private static void registerNativeCallbacks() {
-        // Real Native -> Java channel: the native side caches the
-        // UnifiedHookCoordinator.onNativeDetection(String, String) method id and
-        // calls it from its hook threads (e.g. when /proc/self/maps got filtered
-        // at the fopen level or a suspicious access() was hidden).
         if (!HookConfig.ENABLE_NATIVE_CALLBACKS) {
             XposedEntry.log("[Coordinator] Native->Java callbacks disabled by config");
             return;
@@ -98,107 +89,22 @@ public class UnifiedHookCoordinator {
      */
     public static void onNativeDetection(String event, String data) {
         int n = nativeEventCount.incrementAndGet();
-        XposedEntry.log("[Native->Java #" + n + "] " + event + ": " + data);
+        XposedEntry.logVerbose("[Native->Java #" + n + "] " + event + ": " + data);
     }
 
     /**
-     * Install hooks with Java/Native coordination
+     * Notify Native layer about a Java detection event (no-op if native layer is inactive).
      */
-    private static void installCoordinatedHooks() {
-        // Hook critical detection points with fallback
-        hookWithFallback();
-
-        // Setup bidirectional communication
-        setupCommunicationChannel();
-    }
-
-    /**
-     * Hook with Java -> Native fallback
-     */
-    private static void hookWithFallback() {
-        // Example: File existence check
-        // Java layer hooks File.exists()
-        // If it fails, Native layer hooks access()
-
-        HookUtils.hookMethod(java.io.File.class, "exists",
-            chain -> {
-                java.io.File file = (java.io.File) chain.getThisObject();
-                String path = file.getAbsolutePath();
-
-                // Check if this is a sensitive path
-                if (isSensitivePath(path)) {
-                    XposedEntry.log("[Java] Blocked file check: " + path);
-
-                    // Notify Native layer (if available)
-                    if (nativeLayerAvailable) {
-                        notifyNativeLayer("file_blocked", path);
-                    }
-                    return false;
-                }
-                return chain.proceed();
-            });
-    }
-
-    /**
-     * Setup bidirectional communication
-     */
-    private static void setupCommunicationChannel() {
-        // Java can query Native status
-        // Native can notify Java about detections
-
-        if (nativeLayerAvailable) {
-            // Check Native hook status periodically
-            new Thread(() -> {
-                try {
-                    Thread.sleep(3000);
-                    String status = NativeBypass.getHookStatus();
-                    XposedEntry.log("[Coordinator] Native status: " + status);
-                } catch (Exception e) {
-                    XposedEntry.logError("[Coordinator] Status check failed", e);
-                }
-            }).start();
-        }
-    }
-
-    /**
-     * Notify Native layer about Java detections
-     */
-    private static void notifyNativeLayer(String event, String data) {
-        if (!nativeLayerAvailable) return;
+    public static void notifyNativeLayer(String event, String data) {
+        if (!nativeLayerAvailable || event == null) return;
 
         try {
-            // JNI call to Native layer
             NativeBypass.notifyDetection(event, data);
-        } catch (Throwable t) {
-            // Silent fail
+        } catch (Throwable ignored) {
         }
     }
 
-    /**
-     * Check if path is sensitive
-     */
-    private static boolean isSensitivePath(String path) {
-        if (path == null) return false;
-
-        String[] sensitivePaths = {
-            "/system/bin/su",
-            "/system/xbin/su",
-            "/data/adb/magisk",
-            "/data/adb/lsposed"
-        };
-
-        for (String sensitive : sensitivePaths) {
-            if (path.contains(sensitive)) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
-    /**
-     * Get protection level
-     */
+    /** Get current protection level string. */
     public static String getProtectionLevel() {
         if (nativeLayerAvailable && NativeBypass.isHooksInstalled()) {
             return "Full (80%)";
@@ -211,21 +117,16 @@ public class UnifiedHookCoordinator {
 
     /**
      * Asynchronously wait for the Native layer to finish installing, then report
-     * the final protection level.
-     *
-     * Native hooks are installed on a background thread with a delay (~2-3s), so
-     * reading synchronously would yield the intermediate "Native loading (60%)"
-     * state. This polls until installation completes or times out.
+     * the final protection level and native hook statistics.
      */
     public static void reportFinalProtectionLevelAsync() {
         if (!nativeLayerAvailable) {
-            // No native layer; current state is the final state
             XposedEntry.log("=== Final Protection Level: " + getProtectionLevel() + " ===");
             return;
         }
 
         new Thread(() -> {
-            final int maxWaitMs = 10000;   // wait at most 10 seconds
+            final int maxWaitMs = 10000;
             final int intervalMs = 300;
             int waited = 0;
 
@@ -244,10 +145,8 @@ public class UnifiedHookCoordinator {
                 }
             }
 
-            // Timed out without completing
             XposedEntry.log("=== Final Protection Level: " + getProtectionLevel()
                     + " (native install timed out) ===");
         }, "QQBypass-StatusReporter").start();
     }
 }
-

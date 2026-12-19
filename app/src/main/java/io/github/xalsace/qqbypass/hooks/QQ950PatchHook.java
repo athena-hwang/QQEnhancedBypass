@@ -43,7 +43,7 @@ public class QQ950PatchHook {
             return;
         }
         HookUtils.hookAllMethods(cls, "b", chain -> {
-            // b() returns void - crash-safe
+            if (HookUtils.getReturnType(chain) != void.class) return chain.proceed();
             XposedEntry.log("[QQ950] blocked NTKickProcessor.b (kick suppressed)");
             return null;
         });
@@ -62,7 +62,8 @@ public class QQ950PatchHook {
         };
         for (String m : reportMethods) {
             HookUtils.hookAllMethods(cls, m, chain -> {
-                return null; // all void - crash-safe
+                if (HookUtils.getReturnType(chain) != void.class) return chain.proceed();
+                return null;
             });
         }
     }
@@ -76,7 +77,8 @@ public class QQ950PatchHook {
         if (!HookUtils.classExists(cls)) return;
         for (String m : new String[]{"b", "c"}) {
             HookUtils.hookAllMethods(cls, m, chain -> {
-                return null; // void - crash-safe
+                if (HookUtils.getReturnType(chain) != void.class) return chain.proceed();
+                return null;
             });
         }
     }
@@ -89,8 +91,9 @@ public class QQ950PatchHook {
         final String cls = "com.tencent.mobileqq.channel.ChannelManager";
         if (!HookUtils.classExists(cls)) return;
         HookUtils.hookAllMethods(cls, "checkMethod", chain -> {
+            if (HookUtils.getReturnType(chain) != void.class) return chain.proceed();
             XposedEntry.log("[QQ950] blocked ChannelManager.checkMethod");
-            return null; // void - crash-safe
+            return null;
         });
     }
 
@@ -109,8 +112,10 @@ public class QQ950PatchHook {
         for (final String cls : classes) {
             if (!HookUtils.classExists(cls)) continue;
             HookUtils.hookAllMethods(cls, "reqRiskDetectV2", chain -> {
+                Class<?> rt = HookUtils.getReturnType(chain);
+                if (rt != null && rt.isPrimitive() && rt != void.class) return chain.proceed();
                 XposedEntry.log("[QQ950] blocked reqRiskDetectV2 @ " + cls);
-                return null; // RiskDetectResp (Object) - type-safe
+                return null;
             });
         }
     }
@@ -129,7 +134,9 @@ public class QQ950PatchHook {
             if (!HookUtils.classExists(cls)) continue;
             for (String m : new String[]{"getTuringDID", "getTuringDIDAsync", "getTuringDIDCached"}) {
                 HookUtils.hookAllMethods(cls, m, chain -> {
-                    return null; // Object or void - type-safe
+                    Class<?> rt = HookUtils.getReturnType(chain);
+                    if (rt != null && rt.isPrimitive() && rt != void.class) return chain.proceed();
+                    return null;
                 });
             }
         }

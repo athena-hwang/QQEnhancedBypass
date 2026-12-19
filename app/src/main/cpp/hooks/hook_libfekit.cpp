@@ -1,59 +1,77 @@
 #include "hook_libfekit.h"
 #include "../utils/log.h"
+#include "../utils/stats.h"
 #include <bytehook.h>
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 namespace hook_libfekit {
 
 /**
  * libfekit.so 的检测函数符号被剥离，无法直接 hook。
- * 策略：拦截它依赖的 libc 系统调用（命令执行、字符串匹配、符号解析）。
+ * 策略：拦截它依赖的 libc 系统调用（命令执行、字符串匹配）。
  */
 
-// `su` 作为独立词或路径组件出现（匹配 `su`、`which su`、`/system/xbin/su`、
-// `su -c`，但不匹配 `sushi`/`status`/`issue` 这类含 "su" 子串的无关命令）。
-static bool mentions_su(const char* cmd) {
-    const char* p = cmd;
-    while ((p = strstr(p, "su")) != nullptr) {
-        char before = (p == cmd) ? '\0' : p[-1];
-        char after = p[2];
-        bool left_boundary = (before == '\0' || before == ' ' || before == '/'
-                              || before == '\t' || before == ';' || before == '-');
-        bool right_boundary = (after == '\0' || after == ' ' || after == '\t'
-                              || after == '\n' || after == ';');
-        if (left_boundary && right_boundary) return true;
-        p += 2;
+static bool is_token_sep(char c) {
+    return c == '\0' || isspace(static_cast<unsigned char>(c)) ||
+           c == '"' || c == '\'' || c == ';' || c == '|' || c == '&' || c == '/';
+}
+
+// Match standalone "su" token (avoids false positives on "dumpsys", "result", "issue", etc.).
+static bool contains_su_token(const char* cmd) {
+    if (!cmd) return false;
+    for (const char* p = cmd; *p; ++p) {
+        if ((p[0] == 's' || p[0] == 'S') &&
+            (p[1] == 'u' || p[1] == 'U')) {
+            bool left_ok = (p == cmd) || is_token_sep(p[-1]);
+            bool right_ok = is_token_sep(p[2]);
+            if (left_ok && right_ok) {
+                return true;
+            }
+        }
     }
     return false;
 }
 
-// 是否为 root 检测相关命令（magisk / mount 相关 / su）
-static bool is_root_command(const char* cmd) {
-    return strstr(cmd, "magisk") || strstr(cmd, "/proc/mounts")
-        || strstr(cmd, "mount") || mentions_su(cmd);
+static bool is_root_command(const char* command) {
+    if (!command || !*command) return false;
+    if (strstr(command, "magisk") ||
+        strstr(command, "supersu") ||
+        strstr(command, "superuser") ||
+        strstr(command, "ksud") ||
+        strstr(command, "/proc/mounts") ||
+        strstr(command, "/system/bin/su") ||
+        strstr(command, "/system/xbin/su") ||
+        strstr(command, "/sbin/su") ||
+        strstr(command, "/su/bin/su") ||
+        (strstr(command, "mount") && strstr(command, "grep"))) {
+        return true;
+    }
+    return contains_su_token(command);
 }
 
-// system 代理：阻止 root 检测命令
+// system 代理：阻止 root 检测命令（返回非零退出码表示命令失败/未找到，而非 0）
 static int fake_system(const char* command) {
     BYTEHOOK_STACK_SCOPE();
 
-    if (command && is_root_command(command)) {
+    if (is_root_command(command)) {
         LOGI("Blocked system command: %s", command);
-        return 0;
+        native_stats_bump("system");
+        return 1 << 8; // WIFEXITED with WEXITSTATUS == 1
     }
     return BYTEHOOK_CALL_PREV(fake_system, command);
 }
 
-// popen 代理：阻止管道命令检测
+// popen 代理：阻止管道命令检测（通过真实 popen 返回合法管道，兼容 pclose 且输出为空、退出码为 1）
 static FILE* fake_popen(const char* command, const char* type) {
     BYTEHOOK_STACK_SCOPE();
 
-    if (command && is_root_command(command)) {
+    if (is_root_command(command)) {
         LOGI("Blocked popen command: %s", command);
-        // Empty in-memory stream: reads hit EOF immediately (no su/mount output),
-        // and fmemopen(NULL,...) frees its own buffer on the caller's pclose/fclose.
-        return fmemopen(nullptr, 1, "w+");
+        native_stats_bump("system");
+        return BYTEHOOK_CALL_PREV(fake_popen, "/system/bin/sh -c 'exit 1'", type);
     }
     return BYTEHOOK_CALL_PREV(fake_popen, command, type);
 }
@@ -64,11 +82,13 @@ static char* fake_strstr(const char* haystack, const char* needle) {
 
     char* result = BYTEHOOK_CALL_PREV(fake_strstr, haystack, needle);
     if (result && needle) {
-        const char* sensitive[] = {
-            "lsposed", "xposed", "riru", "zygisk", "magisk", "frida", "KSU", nullptr
+        static constexpr const char* kSensitive[] = {
+            "lsposed", "xposed", "riru", "zygisk", "magisk", "frida",
+            "ksu", "kernelsu", "bytehook", "native-bypass", "xalsace",
+            nullptr
         };
-        for (int i = 0; sensitive[i]; i++) {
-            if (strcmp(needle, sensitive[i]) == 0) {
+        for (int i = 0; kSensitive[i]; ++i) {
+            if (strcasecmp(needle, kSensitive[i]) == 0) {
                 LOGD("Blocked strstr match: %s", needle);
                 return nullptr;
             }
@@ -81,11 +101,12 @@ void install_hooks() {
     LOGI("Installing libfekit hooks (ByteHook)...");
 
     // 命令执行类：全局拦截（调用频率低，安全）
-    bytehook_hook_all(nullptr, "system", (void*)fake_system, nullptr, nullptr);
-    bytehook_hook_all(nullptr, "popen", (void*)fake_popen, nullptr, nullptr);
+    bytehook_hook_all(nullptr, "system", reinterpret_cast<void*>(fake_system), nullptr, nullptr);
+    bytehook_hook_all(nullptr, "popen", reinterpret_cast<void*>(fake_popen), nullptr, nullptr);
 
     // 字符串匹配：仅对 libfekit.so 作为调用方拦截，避免全局性能损耗
-    bytehook_hook_single("libfekit.so", nullptr, "strstr", (void*)fake_strstr, nullptr, nullptr);
+    bytehook_hook_single("libfekit.so", nullptr, "strstr",
+                         reinterpret_cast<void*>(fake_strstr), nullptr, nullptr);
 
     LOGI("libfekit hooks installed");
 }

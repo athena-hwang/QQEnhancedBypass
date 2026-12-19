@@ -3,7 +3,6 @@ package io.github.xalsace.qqbypass.hooks;
 import org.luckypray.dexkit.result.MethodData;
 
 import java.lang.reflect.Member;
-import java.util.Arrays;
 import java.util.List;
 
 import io.github.xalsace.qqbypass.XposedEntry;
@@ -31,24 +30,26 @@ public class DynamicRuntimeMonitorHook {
     public static void hook() {
         if (!HookConfig.ENABLE_RUNTIME_BYPASS) return;
 
-        XposedEntry.log("Initializing DexKit-based Runtime Monitor Bypass");
-
-        // Dynamic hooks: DexKit-discovered Runtime.exec / ProcessBuilder callers
-        // Run in background thread; wait for the shared scan instead of a fixed
-        // sleep (the old sleep(5000) raced the scan and read an empty cache).
         new Thread(() -> {
-            try {
-                if (!DexKitDetector.awaitReady(30000)) {
-                    XposedEntry.log("DynamicRuntime: DexKit not available, skipping dynamic hooks");
-                    return;
-                }
-                hookRuntimeExecCallers();
-                hookProcessBuilderCallers();
-
-            } catch (Exception e) {
-                XposedEntry.log("Dynamic runtime hook setup failed: " + e.getMessage());
+            if (!DexKitDetector.awaitReady(30000)) {
+                XposedEntry.log("DynamicRuntime: DexKit not available, skipping dynamic hooks");
+                return;
             }
+            installNow();
         }, "QQBypass-DynamicRuntime").start();
+    }
+
+    /** Install dynamic runtime hooks immediately (caller guarantees DexKitDetector is ready). */
+    public static void installNow() {
+        if (!HookConfig.ENABLE_RUNTIME_BYPASS || !DexKitDetector.isReady()) return;
+
+        XposedEntry.log("Initializing DexKit-based Runtime Monitor Bypass");
+        try {
+            hookRuntimeExecCallers();
+            hookProcessBuilderCallers();
+        } catch (Throwable e) {
+            XposedEntry.log("Dynamic runtime hook setup failed: " + e.getMessage());
+        }
     }
 
     private static void hookRuntimeExecCallers() {
@@ -73,13 +74,12 @@ public class DynamicRuntimeMonitorHook {
                     continue;
                 }
 
-                // legacy beforeHookedMethod observe -> log args, then proceed
                 HookUtils.hookMember(method, chain -> {
-                    logCommandArgs("Runtime.exec caller: " + className, chain.getArgs().toArray());
+                    logCommandArgs("Runtime.exec caller: " + className, chain.getArgs());
                     return chain.proceed();
                 });
 
-                XposedEntry.log("Hooked Runtime.exec caller: " + className + "." + methodName);
+                XposedEntry.logVerbose("Hooked Runtime.exec caller: " + className + "." + methodName);
 
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook Runtime.exec caller: " + e.getMessage());
@@ -109,11 +109,11 @@ public class DynamicRuntimeMonitorHook {
                 }
 
                 HookUtils.hookMember(method, chain -> {
-                    logCommandArgs("ProcessBuilder caller: " + className, chain.getArgs().toArray());
+                    logCommandArgs("ProcessBuilder caller: " + className, chain.getArgs());
                     return chain.proceed();
                 });
 
-                XposedEntry.log("Hooked ProcessBuilder caller: " + className + "." + methodName);
+                XposedEntry.logVerbose("Hooked ProcessBuilder caller: " + className + "." + methodName);
 
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook ProcessBuilder caller: " + e.getMessage());
@@ -121,18 +121,13 @@ public class DynamicRuntimeMonitorHook {
         }
     }
 
-    private static void logCommandArgs(String tag, Object[] args) {
-        if (args == null) return;
+    private static void logCommandArgs(String tag, List<Object> args) {
+        if (args == null || args.isEmpty()) return;
         for (Object arg : args) {
             if (arg == null) continue;
-            String s;
-            if (arg instanceof String[]) {
-                s = Arrays.toString((String[]) arg);
-            } else {
-                s = arg.toString();
-            }
+            String s = HookUtils.extractCommandString(arg);
             if (isMonitoredCommand(s)) {
-                XposedEntry.log(tag + " observed monitored command: " + s);
+                XposedEntry.logVerbose(tag + " observed monitored command: " + s);
             }
         }
     }

@@ -5,6 +5,7 @@ import java.io.FileInputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
 
 import io.github.libxposed.api.XposedInterface;
@@ -31,31 +32,31 @@ import io.github.xalsace.qqbypass.XposedEntry;
  */
 public class HookConfig {
 
-    private static XposedInterface xposed;
-    public static ClassLoader classLoader;
+    private static volatile XposedInterface xposed;
+    public static volatile ClassLoader classLoader;
 
     // Feature toggles
-    public static boolean ENABLE_NATIVE_HOOKS = true;        // Native layer hooks (70% coverage)
-    public static boolean ENABLE_ROOT_BYPASS = true;
-    public static boolean ENABLE_XPOSED_BYPASS = true;
-    public static boolean ENABLE_DEBUG_BYPASS = true;
-    public static boolean ENABLE_DEVICE_SPOOF = true;
-    public static boolean ENABLE_NETWORK_INTERCEPT = true;
-    public static boolean ENABLE_RUNTIME_BYPASS = true;
-    public static boolean ENABLE_QQ950_PATCH = true;        // QQ 9.3.50 detection-point completion
-    public static boolean ENABLE_QQ950_RISK_BLOCK = true;   // Tier 2: object-return risk blocks (NPE-caveat; disable if NPE appears)
-    public static boolean ENABLE_DYNAMIC_HOOKS = true;      // DexKit dynamic detection layer (main process)
-    public static boolean ENABLE_MSF_SIGNATURE_HOOKS = true; // Native signature-bypass experiment (16-byte compare spoof)
-    public static boolean ENABLE_NATIVE_CALLBACKS = true;   // Native -> Java event channel
+    public static volatile boolean ENABLE_NATIVE_HOOKS = true;        // Native layer hooks (70% coverage)
+    public static volatile boolean ENABLE_ROOT_BYPASS = true;
+    public static volatile boolean ENABLE_XPOSED_BYPASS = true;
+    public static volatile boolean ENABLE_DEBUG_BYPASS = true;
+    public static volatile boolean ENABLE_DEVICE_SPOOF = true;
+    public static volatile boolean ENABLE_NETWORK_INTERCEPT = true;
+    public static volatile boolean ENABLE_RUNTIME_BYPASS = true;
+    public static volatile boolean ENABLE_QQ950_PATCH = true;         // QQ 9.3.50 detection-point completion
+    public static volatile boolean ENABLE_QQ950_RISK_BLOCK = true;    // Tier 2: object-return risk blocks (NPE-caveat; disable if NPE appears)
+    public static volatile boolean ENABLE_DYNAMIC_HOOKS = true;       // DexKit dynamic detection layer (main process)
+    public static volatile boolean ENABLE_MSF_SIGNATURE_HOOKS = true; // Native signature-bypass experiment (16-byte compare spoof)
+    public static volatile boolean ENABLE_NATIVE_CALLBACKS = true;    // Native -> Java event channel
 
     // Verbose logging
-    public static boolean VERBOSE_LOGGING = true;
+    public static volatile boolean VERBOSE_LOGGING = true;
 
     // Fake device info (used when spoofing is enabled)
-    public static String FAKE_IMEI = null; // null = use real device info
-    public static String FAKE_ANDROID_ID = null;
-    public static String FAKE_SERIAL = null;
-    public static String FAKE_DEVICE_ID = null; // null = fall back to FAKE_IMEI for consistency
+    public static volatile String FAKE_IMEI = null; // null = use real device info
+    public static volatile String FAKE_ANDROID_ID = null;
+    public static volatile String FAKE_SERIAL = null;
+    public static volatile String FAKE_DEVICE_ID = null; // null = fall back to FAKE_IMEI for consistency
 
     // Root-manager packages hidden from PackageManager queries.
     // Matching = exact (case-insensitive) OR the contains-heuristics in isRootPackage.
@@ -75,10 +76,10 @@ public class HookConfig {
     ));
 
     // ---- Runtime diagnostics (filled in onPackageReady) ----
-    public static String qqVersionName = "unknown";
-    public static int qqVersionCode = 0;
-    public static boolean isMainProcess = false;
-    public static String loadedConfigPath = null;
+    public static volatile String qqVersionName = "unknown";
+    public static volatile int qqVersionCode = 0;
+    public static volatile boolean isMainProcess = false;
+    public static volatile String loadedConfigPath = null;
 
     /** Candidate external-config paths, probed in order by loadExternalConfig(). */
     public static final String[] CONFIG_PATHS = {
@@ -107,11 +108,11 @@ public class HookConfig {
     /** True when {@code pkg} names a root manager / root-framework package. */
     public static boolean isRootPackage(String pkg) {
         if (pkg == null) return false;
-        String lower = pkg.toLowerCase();
+        String lower = pkg.toLowerCase(Locale.ROOT);
 
         synchronized (ROOT_PACKAGES) {
             for (String p : ROOT_PACKAGES) {
-                if (p != null && lower.equals(p.toLowerCase())) return true;
+                if (p != null && lower.equals(p.toLowerCase(Locale.ROOT))) return true;
             }
         }
 
@@ -136,11 +137,8 @@ public class HookConfig {
             if (!f.canRead()) continue;
             try {
                 Properties props = new Properties();
-                FileInputStream in = new FileInputStream(f);
-                try {
+                try (FileInputStream in = new FileInputStream(f)) {
                     props.load(in);
-                } finally {
-                    in.close();
                 }
 
                 int applied = 0;
@@ -173,7 +171,7 @@ public class HookConfig {
      */
     public static boolean applyProperty(String key, String value) {
         if (key == null) return false;
-        String k = key.trim().toLowerCase();
+        String k = key.trim().toLowerCase(Locale.ROOT);
         String v = value == null ? "" : value.trim();
 
         switch (k) {
@@ -203,7 +201,9 @@ public class HookConfig {
                     synchronized (ROOT_PACKAGES) {
                         for (String p : v.split(",")) {
                             String t = p.trim();
-                            if (!t.isEmpty() && !ROOT_PACKAGES.contains(t)) ROOT_PACKAGES.add(t);
+                            if (!t.isEmpty() && !containsIgnoreCase(ROOT_PACKAGES, t)) {
+                                ROOT_PACKAGES.add(t);
+                            }
                         }
                     }
                 }
@@ -212,6 +212,15 @@ public class HookConfig {
             default:
                 return false;
         }
+    }
+
+    private static boolean containsIgnoreCase(List<String> list, String candidate) {
+        for (String existing : list) {
+            if (existing != null && existing.equalsIgnoreCase(candidate)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static boolean parseBool(String v, boolean def) {

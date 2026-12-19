@@ -8,9 +8,8 @@ import org.luckypray.dexkit.query.FindMethod;
 import org.luckypray.dexkit.query.matchers.MethodMatcher;
 import org.luckypray.dexkit.result.MethodData;
 
-import io.github.xalsace.qqbypass.XposedEntry;
-
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -18,36 +17,27 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 
+import io.github.xalsace.qqbypass.XposedEntry;
 
 /**
  * DexKit-based detector for dynamically locating obfuscated detection points in QQ.
  * Eliminates hardcoded class/method names to survive version updates.
  *
- * Migrated to the modern libxposed API: logging goes through XposedEntry
- * (no legacy XposedBridge dependency).
- *
- * Single shared bridge: DexKitBridge.create() parses the whole APK (~112MB on
- * 9.3.50), so creating one per hook meant 5 full parses per process and, across
- * QQ's several processes, a memory/CPU spike that could get the process killed on
- * cold start. This class now owns ONE bridge; all hooks reuse it via getBridge()
- * after awaitReady(). The bridge is thread-safe (ReentrantReadWriteLock + shared
- * query scheduler), so concurrent findMethod() from multiple hook threads is fine.
+ * Single shared bridge: DexKitBridge.create() parses the whole APK, so this class
+ * owns ONE bridge; all hooks reuse it via cached queries after awaitReady().
  *
  * Process gate: only the process that calls setEnabled(true) (the main QQ process)
- * builds a bridge; subprocesses skip DexKit entirely (awaitReady returns false
- * immediately), keeping the universal framework hooks but paying no parse cost.
+ * builds a bridge; subprocesses skip DexKit entirely.
  */
 public class DexKitDetector {
     private static final String TAG = "DexKitDetector";
     private static volatile DexKitBridge dexKitBridge;
-    private static volatile boolean enabled = false; // set true only in the gated (main) process
-    private static volatile boolean ready = false;   // bridge created and usable
+    private static volatile boolean enabled = false;
+    private static volatile boolean ready = false;
     private static final Object initLock = new Object();
     private static final CountDownLatch readyLatch = new CountDownLatch(1);
-    // ConcurrentHashMap: findXxx() may now run from multiple hook threads at once.
     private static final Map<String, List<MethodData>> detectionCache = new ConcurrentHashMap<>();
 
-    /** Bridge logging onto the module entry (replaces legacy XposedBridge.log). */
     private static void log(String message) {
         XposedEntry.log("[" + TAG + "] " + message);
     }
@@ -57,6 +47,14 @@ public class DexKitDetector {
     public static boolean isEnabled() { return enabled; }
     public static boolean isReady() { return ready; }
     public static DexKitBridge getBridge() { return dexKitBridge; }
+
+    /**
+     * Release any threads blocked on {@link #awaitReady(long)}. Safe to call
+     * multiple times (e.g. from a finally block if init was skipped).
+     */
+    public static void finishInit() {
+        readyLatch.countDown();
+    }
 
     /**
      * Block until the shared bridge is ready, up to timeoutMs.
@@ -88,10 +86,7 @@ public class DexKitDetector {
                 String apkPath = appInfo.sourceDir;
 
                 log("Initializing DexKit with APK: " + apkPath);
-                // Explicitly load libdexkit.so before create(). In an LSPosed host
-                // process System.loadLibrary("dexkit") (what create() calls) can fail
-                // to find the module's native lib on the host path -> UnsatisfiedLinkError.
-                loadDexKitNativeLib(context);
+                loadDexKitNativeLib();
                 dexKitBridge = DexKitBridge.create(apkPath);
                 ready = true;
                 log("DexKit initialized successfully");
@@ -104,284 +99,330 @@ public class DexKitDetector {
         }
     }
 
-    /**
-     * Try to load libdexkit.so from the module's own native library directory.
-     * Falls back to System.loadLibrary if the explicit path isn't resolvable.
-     */
-    private static void loadDexKitNativeLib(Context context) {
-        try {
-            System.loadLibrary("dexkit");
-            log("loadLibrary(dexkit) OK");
-        } catch (Throwable t) {
-            log("loadLibrary(dexkit) failed ("
-                + t.getClass().getSimpleName() + "), trying explicit path...");
-            throw t; // surfaced by caller; explicit-path loading added once confirmed
-        }
+    private static void loadDexKitNativeLib() {
+        System.loadLibrary("dexkit");
+        log("loadLibrary(dexkit) OK");
     }
 
-    /**
-     * Find ArtMethod hook detection methods (QSec ArtTiHookTask / all_so_hook)
-     * Target: methods checking ArtMethod structure modification
-     */
+    // ------------------------------------------------------------------
+    // Cached detection queries (deduplicated via computeIfAbsent)
+    // ------------------------------------------------------------------
+
     public static List<MethodData> findArtHookDetectors() {
-        List<MethodData> cached = detectionCache.get("art_hook");
-        if (cached != null) return cached;
-
-        try {
-            log("Searching for ArtMethod hook detectors...");
-
-            // OR-semantics: usingStrings(...) is AND within one query, so we union
-            // separate single-string queries to catch methods referencing ANY marker.
-            List<MethodData> results = findMethodsUsingAnyString(
-                "ArtMethod", "art_quick", "entry_point", "jni_code",
-                "instrumentationExit", "quick_to_interpreter");
-
-            detectionCache.put("art_hook", results);
-            log("Found " + results.size() + " ArtMethod hook detectors");
-            return results;
-        } catch (Exception e) {
-            log("Error finding ArtMethod detectors: " + e.getMessage());
-            return new ArrayList<>();
-        }
-    }
-
-    /**
-     * Find /proc/self/maps readers (detecting injected .so files)
-     * Target: methods reading maps file to detect LSPosed/Magisk/Zygisk/our module
-     */
-    public static List<MethodData> findMapsReaders() {
-        List<MethodData> cached = detectionCache.get("maps_reader");
-        if (cached != null) return cached;
-
-        try {
-            log("Searching for /proc/self/maps readers...");
-
-            // "/proc/self/maps" is the strong signal; "/proc/self/task" and "/proc/"
-            // catch variants. OR-union so a method needs only one of them.
-            List<MethodData> results = findMethodsUsingAnyString(
-                "/proc/self/maps", "/proc/self/task", "/proc/%d/maps");
-
-            detectionCache.put("maps_reader", results);
-            log("Found " + results.size() + " maps readers");
-            return results;
-        } catch (Exception e) {
-            log("Error finding maps readers: " + e.getMessage());
-            return new ArrayList<>();
-        }
-    }
-
-    /**
-     * Find wtlogin error handlers (w21 "device invalid" logic)
-     * Target: methods processing wtlogin error codes from server
-     */
-    public static List<MethodData> findWtloginErrorHandlers() {
-        List<MethodData> cached = detectionCache.get("wtlogin_error");
-        if (cached != null) return cached;
-
-        try {
-            log("Searching for wtlogin error handlers...");
-
-            List<MethodData> results = new ArrayList<>();
-
-            // Pattern 1: Methods in wtlogin packages
-            results.addAll(dexKitBridge.findMethod(
-                FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                        .declaredClass("com.tencent.mobileqq.msf.core.wtlogin.*")
-                        .usingStrings("error", "code", "msg")
-                    )
-            ));
-
-            // Pattern 2: Methods handling ErrMsg objects
-            results.addAll(dexKitBridge.findMethod(
-                FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                        .paramTypes("oicq.wlogin_sdk.tools.ErrMsg")
-                    )
-            ));
-
-            detectionCache.put("wtlogin_error", results);
-            log("Found " + results.size() + " wtlogin error handlers");
-            return results;
-        } catch (Exception e) {
-            log("Error finding wtlogin handlers: " + e.getMessage());
-            return new ArrayList<>();
-        }
-    }
-
-    /**
-     * Find QSec hook detection methods (registerHookSo / nativeFileHook)
-     * Target: QSec's native hook detection framework
-     */
-    public static List<MethodData> findQSecHookDetectors() {
-        List<MethodData> cached = detectionCache.get("qsec_hook");
-        if (cached != null) return cached;
-
-        try {
-            log("Searching for QSec hook detectors...");
-
-            // OR-semantics: these markers live in different methods, so union them.
-            List<MethodData> results = findMethodsUsingAnyString(
-                "registerHookSo", "nativeFileHook", "isHookedSoLoad", "QSecConfig",
-                "all_so_hook", "ArtTiHookTask");
-
-            detectionCache.put("qsec_hook", results);
-            log("Found " + results.size() + " QSec hook detectors");
-            return results;
-        } catch (Exception e) {
-            log("Error finding QSec detectors: " + e.getMessage());
-            return new ArrayList<>();
-        }
-    }
-
-    /**
-     * Find Runtime.exec callers (root detection via "type su" / "which su")
-     * Target: methods calling Runtime.exec() with su-related commands
-     */
-    public static List<MethodData> findRuntimeExecCallers() {
-        List<MethodData> cached = detectionCache.get("runtime_exec");
-        if (cached != null) return cached;
-
-        try {
-            log("Searching for Runtime.exec callers...");
-
-            List<MethodData> results = dexKitBridge.findMethod(
-                FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                        .addInvoke(MethodMatcher.create()
-                            .declaredClass("java.lang.Runtime")
-                            .name("exec"))
-                        // single string = "contains"; multiple would be AND and over-narrow
-                        .usingStrings("su")
-                    )
-            );
-
-            detectionCache.put("runtime_exec", results);
-            log("Found " + results.size() + " Runtime.exec callers");
-            return results;
-        } catch (Exception e) {
-            log("Error finding Runtime.exec callers: " + e.getMessage());
-            return new ArrayList<>();
-        }
-    }
-
-    /**
-     * Find ProcessBuilder constructors/start callers (alternative to Runtime.exec)
-     */
-    public static List<MethodData> findProcessBuilderCallers() {
-        List<MethodData> cached = detectionCache.get("process_builder");
-        if (cached != null) return cached;
-
-        try {
-            log("Searching for ProcessBuilder callers...");
-
-            List<MethodData> results = dexKitBridge.findMethod(
-                FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                        .addInvoke(MethodMatcher.create()
-                            .declaredClass("java.lang.ProcessBuilder")
-                            .name("start"))
-                    )
-            );
-
-            detectionCache.put("process_builder", results);
-            log("Found " + results.size() + " ProcessBuilder callers");
-            return results;
-        } catch (Exception e) {
-            log("Error finding ProcessBuilder callers: " + e.getMessage());
-            return new ArrayList<>();
-        }
-    }
-
-    /**
-     * Find File.exists callers checking su paths
-     */
-    public static List<MethodData> findSuPathCheckers() {
-        List<MethodData> cached = detectionCache.get("su_path");
-        if (cached != null) return cached;
-
-        try {
-            log("Searching for su path checkers...");
-
-            // Tight fingerprint: a method that references a LITERAL su binary path
-            // AND calls File.exists is almost certainly a real root checker.
-            // The old bare "su" substring matched 903 innocent methods on 9.3.50
-            // (result/measure/issue/... all contain "su"), each then hooked and its
-            // boolean flipped -> startup cost + correctness hazard. The universal
-            // File.exists hook is the runtime safety net for anything this misses.
-            String[] suPaths = {
-                "/system/bin/su", "/system/xbin/su", "/sbin/su",
-                "/su/bin/su", "/system/sd/xbin/su", "/system/bin/failsafe/su",
-                "/data/local/su", "/data/local/xbin/su", "/data/local/bin/su",
-                "/data/adb/magisk"
-            };
-            Map<String, MethodData> unique = new HashMap<>();
-            for (String p : suPaths) {
-                try {
-                    List<MethodData> found = dexKitBridge.findMethod(
-                        FindMethod.create()
-                            .matcher(MethodMatcher.create()
-                                .addInvoke(MethodMatcher.create()
-                                    .declaredClass("java.io.File")
-                                    .name("exists"))
-                                .usingStrings(p))
-                    );
-                    for (MethodData m : found) unique.put(m.getDescriptor(), m);
-                } catch (Exception e) {
-                    log("su-path query failed for '" + p + "': " + e.getMessage());
-                }
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("art_hook", k -> {
+            try {
+                log("Searching for ArtMethod hook detectors...");
+                List<MethodData> results = findMethodsUsingAnyString(bridge,
+                    "ArtMethod", "art_quick", "entry_point", "jni_code",
+                    "instrumentationExit", "quick_to_interpreter");
+                log("Found " + results.size() + " ArtMethod hook detectors");
+                return results;
+            } catch (Exception e) {
+                log("Error finding ArtMethod detectors: " + e.getMessage());
+                return Collections.emptyList();
             }
-            List<MethodData> results = new ArrayList<>(unique.values());
+        });
+    }
 
-            detectionCache.put("su_path", results);
-            log("Found " + results.size() + " su path checkers");
-            return results;
-        } catch (Exception e) {
-            log("Error finding su path checkers: " + e.getMessage());
-            return new ArrayList<>();
-        }
+    public static List<MethodData> findMapsReaders() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("maps_reader", k -> {
+            try {
+                log("Searching for /proc/self/maps readers...");
+                List<MethodData> results = findMethodsUsingAnyString(bridge,
+                    "/proc/self/maps", "/proc/self/task", "/proc/%d/maps");
+                log("Found " + results.size() + " maps readers");
+                return results;
+            } catch (Exception e) {
+                log("Error finding maps readers: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+    }
+
+    public static List<MethodData> findWtloginErrorHandlers() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("wtlogin_error", k -> {
+            try {
+                log("Searching for wtlogin error handlers...");
+                Map<String, MethodData> unique = new HashMap<>();
+
+                for (MethodData m : bridge.findMethod(
+                    FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                            .declaredClass("com.tencent.mobileqq.msf.core.wtlogin.*")
+                            .usingStrings("error", "code", "msg"))
+                )) {
+                    unique.put(m.getDescriptor(), m);
+                }
+
+                for (MethodData m : bridge.findMethod(
+                    FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                            .paramTypes("oicq.wlogin_sdk.tools.ErrMsg"))
+                )) {
+                    unique.put(m.getDescriptor(), m);
+                }
+
+                List<MethodData> results = new ArrayList<>(unique.values());
+                log("Found " + results.size() + " wtlogin error handlers");
+                return results;
+            } catch (Exception e) {
+                log("Error finding wtlogin handlers: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+    }
+
+    public static List<MethodData> findQSecHookDetectors() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("qsec_hook", k -> {
+            try {
+                log("Searching for QSec hook detectors...");
+                List<MethodData> results = findMethodsUsingAnyString(bridge,
+                    "registerHookSo", "nativeFileHook", "isHookedSoLoad", "QSecConfig",
+                    "all_so_hook", "ArtTiHookTask");
+                log("Found " + results.size() + " QSec hook detectors");
+                return results;
+            } catch (Exception e) {
+                log("Error finding QSec detectors: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+    }
+
+    public static List<MethodData> findRuntimeExecCallers() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("runtime_exec", k -> {
+            try {
+                log("Searching for Runtime.exec callers...");
+                List<MethodData> results = bridge.findMethod(
+                    FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                            .addInvoke(MethodMatcher.create()
+                                .declaredClass("java.lang.Runtime")
+                                .name("exec"))
+                            .usingStrings("su"))
+                );
+                log("Found " + results.size() + " Runtime.exec callers");
+                return results;
+            } catch (Exception e) {
+                log("Error finding Runtime.exec callers: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+    }
+
+    public static List<MethodData> findProcessBuilderCallers() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("process_builder", k -> {
+            try {
+                log("Searching for ProcessBuilder callers...");
+                List<MethodData> results = bridge.findMethod(
+                    FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                            .addInvoke(MethodMatcher.create()
+                                .declaredClass("java.lang.ProcessBuilder")
+                                .name("start")))
+                );
+                log("Found " + results.size() + " ProcessBuilder callers");
+                return results;
+            } catch (Exception e) {
+                log("Error finding ProcessBuilder callers: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+    }
+
+    public static List<MethodData> findSuPathCheckers() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("su_path", k -> {
+            try {
+                log("Searching for su path checkers...");
+                String[] suPaths = {
+                    "/system/bin/su", "/system/xbin/su", "/sbin/su",
+                    "/su/bin/su", "/system/sd/xbin/su", "/system/bin/failsafe/su",
+                    "/data/local/su", "/data/local/xbin/su", "/data/local/bin/su",
+                    "/data/adb/magisk"
+                };
+                Map<String, MethodData> unique = new HashMap<>();
+                for (String p : suPaths) {
+                    try {
+                        List<MethodData> found = bridge.findMethod(
+                            FindMethod.create()
+                                .matcher(MethodMatcher.create()
+                                    .addInvoke(MethodMatcher.create()
+                                        .declaredClass("java.io.File")
+                                        .name("exists"))
+                                    .usingStrings(p))
+                        );
+                        for (MethodData m : found) unique.put(m.getDescriptor(), m);
+                    } catch (Exception e) {
+                        log("su-path query failed for '" + p + "': " + e.getMessage());
+                    }
+                }
+                List<MethodData> results = new ArrayList<>(unique.values());
+                log("Found " + results.size() + " su path checkers");
+                return results;
+            } catch (Exception e) {
+                log("Error finding su path checkers: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+    }
+
+    public static List<MethodData> findSuspiciousPackageQueries() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("package_query", k -> {
+            try {
+                log("Searching for suspicious package queries...");
+                List<MethodData> results = bridge.findMethod(
+                    FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                            .addInvoke(MethodMatcher.create()
+                                .declaredClass("android.content.pm.PackageManager")
+                                .name("getPackageInfo"))
+                            .usingStrings("magisk"))
+                );
+                log("Found " + results.size() + " package query methods");
+                return results;
+            } catch (Exception e) {
+                log("Error finding package queries: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+    }
+
+    public static List<MethodData> findDebugCheckers() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("debug_checkers", k -> {
+            try {
+                return bridge.findMethod(
+                    FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                            .addInvoke(MethodMatcher.create()
+                                .declaredClass("android.os.Debug")
+                                .name("isDebuggerConnected")))
+                );
+            } catch (Exception e) {
+                log("Error finding debug checkers: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+    }
+
+    public static List<MethodData> findTracerPidReaders() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("tracer_pid", k -> {
+            try {
+                return bridge.findMethod(
+                    FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                            .usingStrings("TracerPid"))
+                );
+            } catch (Exception e) {
+                log("Error finding TracerPid readers: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
     }
 
     /**
-     * Find PackageManager queries for Magisk/LSPosed packages
+     * Find emulator checkers using OR-semantics across known emulator markers
+     * (previous multi-arg usingStrings used AND-semantics and missed single-marker methods).
      */
-    public static List<MethodData> findSuspiciousPackageQueries() {
-        List<MethodData> cached = detectionCache.get("package_query");
-        if (cached != null) return cached;
+    public static List<MethodData> findEmulatorCheckers() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("emulator_checkers", k -> {
+            try {
+                return findMethodsUsingAnyString(bridge,
+                    "goldfish", "ranchu", "ro.kernel.qemu", "vbox86", "genymotion");
+            } catch (Exception e) {
+                log("Error finding emulator checkers: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+    }
 
-        try {
-            log("Searching for suspicious package queries...");
+    public static List<MethodData> findImeiReaders() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("imei_readers", k -> {
+            try {
+                return bridge.findMethod(
+                    FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                            .addInvoke(MethodMatcher.create()
+                                .declaredClass("android.telephony.TelephonyManager")
+                                .name("getDeviceId")))
+                );
+            } catch (Exception e) {
+                log("Error finding IMEI readers: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+    }
 
-            List<MethodData> results = dexKitBridge.findMethod(
-                FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                        .addInvoke(MethodMatcher.create()
-                            .declaredClass("android.content.pm.PackageManager")
-                            .name("getPackageInfo"))
-                        // single "contains" marker; runtime isSuspiciousPackage() does the rest
-                        .usingStrings("magisk")
-                    )
-            );
+    public static List<MethodData> findAndroidIdReaders() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("android_id_readers", k -> {
+            try {
+                return bridge.findMethod(
+                    FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                            .addInvoke(MethodMatcher.create()
+                                .declaredClass("android.provider.Settings$Secure")
+                                .name("getString"))
+                            .usingStrings("android_id"))
+                );
+            } catch (Exception e) {
+                log("Error finding Android ID readers: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
+    }
 
-            detectionCache.put("package_query", results);
-            log("Found " + results.size() + " package query methods");
-            return results;
-        } catch (Exception e) {
-            log("Error finding package queries: " + e.getMessage());
-            return new ArrayList<>();
-        }
+    public static List<MethodData> findSerialReaders() {
+        DexKitBridge bridge = dexKitBridge;
+        if (bridge == null) return Collections.emptyList();
+        return detectionCache.computeIfAbsent("serial_readers", k -> {
+            try {
+                return bridge.findMethod(
+                    FindMethod.create()
+                        .matcher(MethodMatcher.create()
+                            .addInvoke(MethodMatcher.create()
+                                .declaredClass("android.os.Build")
+                                .name("getSerial")))
+                );
+            } catch (Exception e) {
+                log("Error finding Serial readers: " + e.getMessage());
+                return Collections.emptyList();
+            }
+        });
     }
 
     /**
      * Run one findMethod query per string (OR-semantics) and union the results,
-     * de-duplicating by DEX descriptor. DexKit's usingStrings(vararg) is AND within
-     * a single query, which is wrong when markers live in different methods.
+     * de-duplicating by DEX descriptor.
      */
-    private static List<MethodData> findMethodsUsingAnyString(String... markers) {
+    private static List<MethodData> findMethodsUsingAnyString(DexKitBridge bridge, String... markers) {
         Map<String, MethodData> unique = new HashMap<>();
         for (String marker : markers) {
             try {
-                List<MethodData> found = dexKitBridge.findMethod(
+                List<MethodData> found = bridge.findMethod(
                     FindMethod.create()
                         .matcher(MethodMatcher.create().usingStrings(marker))
                 );
@@ -395,19 +436,10 @@ public class DexKitDetector {
         return new ArrayList<>(unique.values());
     }
 
-    /**
-     * Get all cached detection results
-     */
     public static Map<String, List<MethodData>> getAllDetectionResults() {
         return new HashMap<>(detectionCache);
     }
 
-    /**
-     * Release DexKit resources. Note: hooks resolve their target Members during
-     * the scan and don't need the bridge afterward, but we keep it alive by
-     * default (release not called from XposedEntry) so late/lazy findXxx() calls
-     * still work. Call explicitly only when you know no more queries will run.
-     */
     public static void release() {
         synchronized (initLock) {
             ready = false;

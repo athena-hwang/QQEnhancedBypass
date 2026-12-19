@@ -1,8 +1,5 @@
 package io.github.xalsace.qqbypass.hooks;
 
-import org.luckypray.dexkit.DexKitBridge;
-import org.luckypray.dexkit.query.FindMethod;
-import org.luckypray.dexkit.query.matchers.MethodMatcher;
 import org.luckypray.dexkit.result.MethodData;
 
 import java.lang.reflect.Member;
@@ -30,71 +27,37 @@ public class DynamicDeviceInfoHook {
     public static void hook() {
         if (!HookConfig.ENABLE_DEVICE_SPOOF) return;
 
-        XposedEntry.log("Initializing DexKit-based Device Info Protection");
-
         new Thread(() -> {
-            try {
-                // Wait for the single shared bridge instead of building our own.
-                // Returns false immediately in a subprocess (DexKit gated off).
-                if (!DexKitDetector.awaitReady(30000)) {
-                    XposedEntry.log("DynamicDevice: DexKit not available, skipping");
-                    return;
-                }
-                hookDeviceInfoReaders();
-
-            } catch (Exception e) {
-                XposedEntry.log("Dynamic device info hook failed: " + e.getMessage());
+            if (!DexKitDetector.awaitReady(30000)) {
+                XposedEntry.log("DynamicDevice: DexKit not available, skipping");
+                return;
             }
+            installNow();
         }, "QQBypass-DynamicDevice").start();
+    }
+
+    /** Install dynamic device-info observers immediately (caller guarantees DexKitDetector is ready). */
+    public static void installNow() {
+        if (!HookConfig.ENABLE_DEVICE_SPOOF || !DexKitDetector.isReady()) return;
+
+        XposedEntry.log("Initializing DexKit-based Device Info Protection");
+        try {
+            hookDeviceInfoReaders();
+        } catch (Throwable e) {
+            XposedEntry.log("Dynamic device info hook failed: " + e.getMessage());
+        }
     }
 
     private static void hookDeviceInfoReaders() {
         try {
-            XposedEntry.log("DynamicDevice: Searching for device info readers...");
-
-            // Reuse the shared bridge (owned by DexKitDetector); do NOT close it here.
-            DexKitBridge bridge = DexKitDetector.getBridge();
-            if (bridge == null) {
-                XposedEntry.log("DynamicDevice: shared bridge null, skipping");
-                return;
-            }
-
-            // Find methods calling TelephonyManager.getDeviceId (IMEI)
-            List<MethodData> imeiReaders = bridge.findMethod(
-                FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                        .addInvoke(MethodMatcher.create()
-                            .declaredClass("android.telephony.TelephonyManager")
-                            .name("getDeviceId"))
-                    )
-            );
-
-            // Find methods calling Settings.Secure.getString(ANDROID_ID)
-            List<MethodData> androidIdReaders = bridge.findMethod(
-                FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                        .addInvoke(MethodMatcher.create()
-                            .declaredClass("android.provider.Settings$Secure")
-                            .name("getString"))
-                        .usingStrings("android_id")
-                    )
-            );
-
-            // Find methods calling Build.getSerial()
-            List<MethodData> serialReaders = bridge.findMethod(
-                FindMethod.create()
-                    .matcher(MethodMatcher.create()
-                        .addInvoke(MethodMatcher.create()
-                            .declaredClass("android.os.Build")
-                            .name("getSerial"))
-                    )
-            );
+            List<MethodData> imeiReaders = DexKitDetector.findImeiReaders();
+            List<MethodData> androidIdReaders = DexKitDetector.findAndroidIdReaders();
+            List<MethodData> serialReaders = DexKitDetector.findSerialReaders();
 
             XposedEntry.log("DynamicDevice: Found " + imeiReaders.size() + " IMEI readers");
             XposedEntry.log("DynamicDevice: Found " + androidIdReaders.size() + " Android ID readers");
             XposedEntry.log("DynamicDevice: Found " + serialReaders.size() + " Serial readers");
 
-            // Hook all discovered readers to monitor cross-validation
             hookDeviceReaderList(imeiReaders, "IMEI");
             hookDeviceReaderList(androidIdReaders, "AndroidID");
             hookDeviceReaderList(serialReaders, "Serial");

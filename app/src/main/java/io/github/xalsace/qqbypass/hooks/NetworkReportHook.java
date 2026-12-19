@@ -1,6 +1,5 @@
 package io.github.xalsace.qqbypass.hooks;
 
-import java.lang.reflect.Method;
 import java.util.List;
 
 import io.github.xalsace.qqbypass.XposedEntry;
@@ -52,8 +51,8 @@ public class NetworkReportHook {
                 if (shouldBlock(command)) {
                     // Only override the return value if type-safe. Returning null for a
                     // primitive-returning method would trigger an unbox crash.
-                    Class<?> returnType = ((Method) chain.getExecutable()).getReturnType();
-                    if (returnType.isPrimitive() && returnType != void.class) {
+                    Class<?> returnType = HookUtils.getReturnType(chain);
+                    if (returnType != null && returnType.isPrimitive() && returnType != void.class) {
                         XposedEntry.log("ChannelProxyExt (not blocked, primitive return "
                             + returnType.getName() + "): " + command);
                         return chain.proceed();
@@ -82,7 +81,7 @@ public class NetworkReportHook {
         // Real path (QQ 9.3.50): com.tencent.mobileqq.msf.core.MsfCore
         HookUtils.hookAllMethods("com.tencent.mobileqq.msf.core.MsfCore", "sendSsoMsg", chain -> {
             List<Object> args = chain.getArgs();
-            if (args.isEmpty()) return chain.proceed();
+            if (args.isEmpty() || args.get(0) == null) return chain.proceed();
 
             Object toServiceMsg = args.get(0);
             Object cmdObj = HookUtils.callMethod(toServiceMsg, "getServiceCmd");
@@ -90,15 +89,21 @@ public class NetworkReportHook {
 
             if (shouldBlock(command)) {
                 // Type-safe block: only override the result for int/long/void returns.
-                Class<?> returnType = ((Method) chain.getExecutable()).getReturnType();
+                Class<?> returnType = HookUtils.getReturnType(chain);
                 if (returnType == int.class) {
                     int seq = 0;
-                    try { seq = (int) HookUtils.callMethod(toServiceMsg, "getRequestSsoSeq"); } catch (Throwable ignored) { }
+                    try {
+                        Object seqObj = HookUtils.callMethod(toServiceMsg, "getRequestSsoSeq");
+                        if (seqObj instanceof Number) seq = ((Number) seqObj).intValue();
+                    } catch (Throwable ignored) { }
                     XposedEntry.log("Blocked MsfCore: " + command);
                     return seq;
                 } else if (returnType == long.class) {
                     long seq = 0L;
-                    try { seq = ((Number) HookUtils.callMethod(toServiceMsg, "getRequestSsoSeq")).longValue(); } catch (Throwable ignored) { }
+                    try {
+                        Object seqObj = HookUtils.callMethod(toServiceMsg, "getRequestSsoSeq");
+                        if (seqObj instanceof Number) seq = ((Number) seqObj).longValue();
+                    } catch (Throwable ignored) { }
                     XposedEntry.log("Blocked MsfCore: " + command);
                     return seq;
                 } else if (returnType == void.class) {
@@ -106,7 +111,7 @@ public class NetworkReportHook {
                     return null;
                 } else {
                     XposedEntry.log("MsfCore (not blocked, return type "
-                        + returnType.getName() + "): " + command);
+                        + (returnType != null ? returnType.getName() : "unknown") + "): " + command);
                     return chain.proceed();
                 }
             }
@@ -125,16 +130,16 @@ public class NetworkReportHook {
         };
 
         for (String className : turingClasses) {
-            // Block all TuringFD operations (void/Object returns)
-            HookUtils.hookAllMethods(className, "a", chain -> null);
+            // Return-type-safe block across all overloads of "a" (avoids primitive unbox NPE).
+            HookUtils.hookAllMethods(className, "a", chain ->
+                HookUtils.defaultValueFor(HookUtils.getReturnType(chain)));
         }
     }
 
     private static void hookWlogin() {
         HookUtils.hookAllMethods("oicq.wlogin_sdk.request.w", "h", chain -> {
             Object result = chain.proceed();
-            // Modify device fingerprint before sending
-            XposedEntry.log("Intercepted Wlogin device fingerprint");
+            XposedEntry.logVerbose("Intercepted Wlogin device fingerprint");
             return result;
         });
     }

@@ -3,15 +3,15 @@ package io.github.xalsace.qqbypass;
 import android.util.Log;
 
 /**
- * JNI bridge for native hooks
+ * JNI bridge for native hooks.
  *
- * This class loads the native library and provides interface
- * to initialize and check native hook status.
+ * Loads the native library and provides the Java interface to initialize,
+ * configure, and query native hook status.
  */
 public class NativeBypass {
 
     private static final String TAG = "NativeBypass";
-    private static boolean libraryLoaded = false;
+    private static volatile boolean libraryLoaded = false;
 
     static {
         try {
@@ -32,17 +32,12 @@ public class NativeBypass {
         }
     }
 
-    /**
-     * Check if native library is loaded
-     */
+    /** Check if native library is loaded. */
     public static boolean isLibraryLoaded() {
         return libraryLoaded;
     }
 
-    /**
-     * Initialize native hooks
-     * This should be called early in QQ's lifecycle
-     */
+    /** Initialize native hooks early in QQ's lifecycle. */
     public static void initNativeHooks() {
         if (!libraryLoaded) {
             Log.e(TAG, "Native library not loaded, cannot init hooks");
@@ -57,9 +52,7 @@ public class NativeBypass {
         }
     }
 
-    /**
-     * Check if native hooks are installed
-     */
+    /** Check if native hooks are installed. */
     public static boolean isHooksInstalled() {
         if (!libraryLoaded) {
             return false;
@@ -73,9 +66,7 @@ public class NativeBypass {
         }
     }
 
-    /**
-     * Get hook status message
-     */
+    /** Get hook status message. */
     public static String getHookStatus() {
         if (!libraryLoaded) {
             return "Native library not loaded";
@@ -88,17 +79,14 @@ public class NativeBypass {
         }
     }
 
-    /**
-     * Notify Native layer about Java detection event
-     * This enables Java → Native communication
-     */
+    /** Notify Native layer about a Java detection event (Java -> Native). */
     public static void notifyDetection(String event, String data) {
-        if (!libraryLoaded) {
+        if (!libraryLoaded || event == null) {
             return;
         }
 
         try {
-            notifyDetectionNative(event, data);
+            notifyDetectionNative(event, data != null ? data : "");
         } catch (Throwable t) {
             Log.w(TAG, "Failed to notify native layer: " + t.getMessage());
         }
@@ -106,8 +94,8 @@ public class NativeBypass {
 
     /**
      * Register the Native -> Java callback channel.
-     * Caches the UnifiedHookCoordinator.onNativeDetection method id on the
-     * native side so native hook threads can report events back to Java.
+     * Caches UnifiedHookCoordinator.onNativeDetection on the native side so
+     * native hook threads can report events back to Java.
      */
     public static void registerNativeCallback() {
         if (!libraryLoaded) {
@@ -138,11 +126,9 @@ public class NativeBypass {
         }
     }
 
-    /**
-     * Check if specific Native hook is active
-     */
+    /** Check if a specific Native hook is active. */
     public static boolean isHookActive(String hookName) {
-        if (!libraryLoaded) {
+        if (!libraryLoaded || hookName == null) {
             return false;
         }
 
@@ -153,9 +139,7 @@ public class NativeBypass {
         }
     }
 
-    /**
-     * Get detailed hook statistics
-     */
+    /** Get detailed hook statistics. */
     public static String getHookStatistics() {
         if (!libraryLoaded) {
             return "Native layer unavailable";

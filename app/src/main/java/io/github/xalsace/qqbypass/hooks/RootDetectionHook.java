@@ -19,6 +19,33 @@ import io.github.xalsace.qqbypass.utils.HookUtils;
  */
 public class RootDetectionHook {
 
+    private static final String[] SUSPICIOUS_PATHS = {
+        "/data/local/su",
+        "/data/local/bin/su",
+        "/data/local/xbin/su",
+        "/sbin/su",
+        "/su/bin/su",
+        "/system/bin/su",
+        "/system/bin/.ext/.su",
+        "/system/sd/xbin/su",
+        "/system/usr/we-need-root/su",
+        "/system/xbin/su",
+        "/system/app/Superuser.apk",
+        "/system/app/SuperSU.apk",
+        "/system/etc/init.d/99SuperSUDaemon",
+        "/dev/com.koushikdutta.superuser.daemon/",
+        "/system/xbin/daemonsu",
+        // Magisk
+        "/data/adb/magisk",
+        "/sbin/.magisk",
+        "/cache/magisk.log",
+        "/data/magisk.img",
+        "/data/adb/magisk.img",
+        // KernelSU
+        "/data/adb/ksu",
+        "/data/adb/ksud"
+    };
+
     public static void hook() {
         if (!HookConfig.ENABLE_ROOT_BYPASS) return;
 
@@ -37,53 +64,57 @@ public class RootDetectionHook {
             // This method collects device info including root status.
             // We let it run but block the network report elsewhere.
             Object result = chain.proceed();
-            XposedEntry.log("Wlogin root check intercepted");
+            XposedEntry.logVerbose("Wlogin root check intercepted");
             return result;
         });
     }
 
     private static void hookLightDeviceRoot() {
         HookUtils.hookMethod("org.light.device.LightDeviceUtils", "isRooted", chain -> {
-            XposedEntry.log("LightDevice isRooted: false");
+            XposedEntry.logVerbose("LightDevice isRooted: false");
             return false;
         });
     }
 
     private static void hookTenpayRoot() {
         HookUtils.hookMethod("com.tenpay.charge.v2.util.ChargeV2Utils", "isDeviceRooted", chain -> {
-            XposedEntry.log("Tenpay isDeviceRooted: false");
+            XposedEntry.logVerbose("Tenpay isDeviceRooted: false");
             return false;
         });
     }
 
     private static void hookFileExists() {
-        // Hook File.exists() to hide su binaries and root manager apps
+        // Hook File.exists() to hide su binaries and root manager paths
         HookUtils.hookMethod(File.class, "exists", chain -> {
-            File file = (File) chain.getThisObject();
-            String path = file.getAbsolutePath();
+            Object self = chain.getThisObject();
+            if (self instanceof File) {
+                File file = (File) self;
+                String path = file.getPath();
+                if (!path.startsWith("/")) {
+                    path = file.getAbsolutePath();
+                }
 
-            if (isSuspiciousPath(path)) {
-                return false;
+                if (isSuspiciousPath(path)) {
+                    XposedEntry.logVerbose("[Java] Blocked root file check: " + path);
+                    UnifiedHookCoordinator.notifyNativeLayer("file_blocked", path);
+                    return false;
+                }
             }
             return chain.proceed();
         });
     }
 
     private static void hookRuntimeExec() {
-        // Hook Runtime.exec to prevent command-based detection
+        // Hook Runtime.exec overloads (String and String[]) to neutralize root probes.
         HookUtils.hookAllMethods("java.lang.Runtime", "exec", chain -> {
             List<Object> args = chain.getArgs();
             if (!args.isEmpty()) {
-                String command = args.get(0).toString();
-
-                if (command.contains("su") ||
-                    command.contains("magisk") ||
-                    command.contains("/system/xbin/which") ||
-                    (command.contains("mount") && command.contains("grep"))) {
-
+                String command = HookUtils.extractCommandString(args.get(0));
+                if (HookUtils.isRootProbeCommand(command)) {
                     XposedEntry.log("Blocked Runtime.exec: " + command);
-                    // Return a dummy process that exits immediately
-                    return new ProcessBuilder("echo").start();
+                    // Return a harmless process with empty stdout and non-zero exit code (1),
+                    // matching unrooted behavior where `su` / `which su` fails.
+                    return new ProcessBuilder("/system/bin/sh", "-c", "exit 1").start();
                 }
             }
             return chain.proceed();
@@ -92,19 +123,17 @@ public class RootDetectionHook {
 
     private static void hookPackageManager() {
         // Hide root-management apps from PackageManager queries.
-        // Single-package lookups: throw NameNotFoundException with PASSTHROUGH so
-        // the checked exception propagates (legacy beforeHookedMethod throw
-        // semantics; default PROTECTATIVE mode would swallow it).
-        // List lookups: filter the returned list in place.
         for (String method : new String[]{"getPackageInfo", "getApplicationInfo"}) {
             HookUtils.hookAllMethods("android.app.ApplicationPackageManager", method,
                 ExceptionMode.PASSTHROUGH, chain -> {
                     List<Object> args = chain.getArgs();
                     if (!args.isEmpty() && args.get(0) instanceof String
                             && HookConfig.isRootPackage((String) args.get(0))) {
-                        XposedEntry.log("Hidden root package: " + args.get(0));
+                        String pkg = (String) args.get(0);
+                        XposedEntry.logVerbose("Hidden root package: " + pkg);
+                        UnifiedHookCoordinator.notifyNativeLayer("package_hidden", pkg);
                         throw new android.content.pm.PackageManager.NameNotFoundException(
-                            "Package not found: " + args.get(0));
+                            "Package not found: " + pkg);
                     }
                     return chain.proceed();
                 });
@@ -117,7 +146,7 @@ public class RootDetectionHook {
 
                 @SuppressWarnings("unchecked")
                 List<Object> source = (List<Object>) result;
-                List<Object> filtered = new ArrayList<>();
+                List<Object> filtered = new ArrayList<>(source.size());
                 boolean changed = false;
 
                 for (Object item : source) {
@@ -130,7 +159,7 @@ public class RootDetectionHook {
                 }
 
                 if (changed) {
-                    XposedEntry.log("Filtered " + (source.size() - filtered.size())
+                    XposedEntry.logVerbose("Filtered " + (source.size() - filtered.size())
                         + " root package(s) from " + method);
                     return filtered;
                 }
@@ -141,6 +170,7 @@ public class RootDetectionHook {
 
     /** Read a public String field (PackageInfo.packageName / ApplicationInfo.packageName). */
     private static String publicStringField(Object obj, String fieldName) {
+        if (obj == null) return null;
         try {
             Field f = obj.getClass().getField(fieldName);
             Object v = f.get(obj);
@@ -150,35 +180,9 @@ public class RootDetectionHook {
         }
     }
 
-    private static boolean isSuspiciousPath(String path) {
-        String[] suspiciousPaths = {
-            "/data/local/su",
-            "/data/local/bin/su",
-            "/data/local/xbin/su",
-            "/sbin/su",
-            "/su/bin/su",
-            "/system/bin/su",
-            "/system/bin/.ext/.su",
-            "/system/sd/xbin/su",
-            "/system/usr/we-need-root/su",
-            "/system/xbin/su",
-            "/system/app/Superuser.apk",
-            "/system/app/SuperSU.apk",
-            "/system/etc/init.d/99SuperSUDaemon",
-            "/dev/com.koushikdutta.superuser.daemon/",
-            "/system/xbin/daemonsu",
-            // Magisk
-            "/data/adb/magisk",
-            "/sbin/.magisk",
-            "/cache/magisk.log",
-            "/data/magisk.img",
-            "/data/adb/magisk.img",
-            // KernelSU
-            "/data/adb/ksu",
-            "/data/adb/ksud"
-        };
-
-        for (String suspicious : suspiciousPaths) {
+    static boolean isSuspiciousPath(String path) {
+        if (path == null) return false;
+        for (String suspicious : SUSPICIOUS_PATHS) {
             if (path.contains(suspicious)) {
                 return true;
             }

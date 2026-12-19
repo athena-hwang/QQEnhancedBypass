@@ -22,63 +22,63 @@
 
 namespace hook_libmsf {
 
-static int (*original_memcmp_msfkernel)(const void*, const void*, size_t) = nullptr;
-static int (*original_memcmp_msfboot)(const void*, const void*, size_t) = nullptr;
+static int hooked_memcmp_msfkernel(const void* a, const void* b, size_t n) {
+    BYTEHOOK_STACK_SCOPE();
 
-static int spoof_digest_mismatch(const void* a, const void* b, size_t n,
-                                 int (*orig)(const void*, const void*, size_t)) {
-    if (!orig) return 0;
-    int r = orig(a, b, n);
+    int r = BYTEHOOK_CALL_PREV(hooked_memcmp_msfkernel, a, b, n);
     if (r != 0 && n == 16) {
-        LOGI("Signature digest mismatch spoofed to match (16-byte compare)");
+        LOGI("Signature digest mismatch spoofed to match (libMSFKernel 16-byte compare)");
         native_stats_bump("signature");
         return 0;
     }
     return r;
 }
 
-static int hooked_memcmp_msfkernel(const void* a, const void* b, size_t n) {
-    return spoof_digest_mismatch(a, b, n, original_memcmp_msfkernel);
-}
-
 static int hooked_memcmp_msfboot(const void* a, const void* b, size_t n) {
-    return spoof_digest_mismatch(a, b, n, original_memcmp_msfboot);
+    BYTEHOOK_STACK_SCOPE();
+
+    int r = BYTEHOOK_CALL_PREV(hooked_memcmp_msfboot, a, b, n);
+    if (r != 0 && n == 16) {
+        LOGI("Signature digest mismatch spoofed to match (libmsfbootV2 16-byte compare)");
+        native_stats_bump("signature");
+        return 0;
+    }
+    return r;
 }
 
 void install_hooks() {
     LOGI("Installing libMSF signature hooks (experimental)...");
 
-    // PLT-scope memcmp inside the two verifying libraries.
-    bytehook_stub_t stub = bytehook_hook_single(
+    // PLT-scope memcmp inside the two verifying libraries (AUTOMATIC mode uses
+    // BYTEHOOK_STACK_SCOPE + BYTEHOOK_CALL_PREV; 6th arg is callback user data).
+    bytehook_stub_t stub_kernel = bytehook_hook_single(
         "libMSFKernel.so",
         nullptr,
         "memcmp",
-        (void*)hooked_memcmp_msfkernel,
+        reinterpret_cast<void*>(hooked_memcmp_msfkernel),
         nullptr,
-        (void**)&original_memcmp_msfkernel
+        nullptr
     );
-    if (stub == nullptr) {
-        LOGW("libMSFKernel memcmp hook not installed (library not loaded yet?)");
-        original_memcmp_msfkernel = nullptr;
+    if (stub_kernel == nullptr) {
+        LOGW("libMSFKernel memcmp hook registration failed");
     }
 
-    stub = bytehook_hook_single(
+    bytehook_stub_t stub_boot = bytehook_hook_single(
         "libmsfbootV2.so",
         nullptr,
         "memcmp",
-        (void*)hooked_memcmp_msfboot,
+        reinterpret_cast<void*>(hooked_memcmp_msfboot),
         nullptr,
-        (void**)&original_memcmp_msfboot
+        nullptr
     );
-    if (stub == nullptr) {
-        LOGW("libmsfbootV2 memcmp hook not installed (library not loaded yet?)");
-        original_memcmp_msfboot = nullptr;
+    if (stub_boot == nullptr) {
+        LOGW("libmsfbootV2 memcmp hook registration failed");
     }
 
-    if (original_memcmp_msfkernel || original_memcmp_msfboot) {
-        LOGI("libMSF signature hooks active (16-byte digest compare spoof)");
+    if (stub_kernel != nullptr || stub_boot != nullptr) {
+        LOGI("libMSF signature hooks registered (16-byte digest compare spoof)");
     } else {
-        LOGI("libMSF signature hooks deferred: neither library resolved yet");
+        LOGW("libMSF signature hooks failed to register");
     }
 }
 

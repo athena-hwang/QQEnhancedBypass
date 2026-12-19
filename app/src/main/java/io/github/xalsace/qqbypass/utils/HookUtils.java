@@ -4,11 +4,15 @@ import android.util.Log;
 
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
+import java.lang.reflect.Member;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 import io.github.libxposed.api.XposedInterface;
+import io.github.libxposed.api.XposedInterface.Chain;
 import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.libxposed.api.XposedInterface.Hooker;
 
@@ -17,29 +21,17 @@ import io.github.xalsace.qqbypass.config.HookConfig;
 /**
  * Utility class for common hook operations, built on the modern libxposed
  * (LSPosed) API ({@code io.github.libxposed.api}).
- *
- * <p>This replaces the legacy {@code de.robv.android.xposed} helpers
- * (XposedHelpers / XposedBridge / XC_MethodHook). Hook callbacks are now
- * {@link Hooker} interceptors that receive a {@code Chain} instead of the
- * old before/after {@code XC_MethodHook} model:</p>
- *
- * <ul>
- *   <li>legacy {@code beforeHookedMethod} + {@code setResult(x)}
- *       -> {@code chain -> { ...; return x; }} (skip the original)</li>
- *   <li>legacy {@code afterHookedMethod}
- *       -> {@code chain -> { Object r = chain.proceed(); ...; return r; }}</li>
- *   <li>legacy {@code param.setResult(x)} -> {@code return x}</li>
- *   <li>legacy {@code param.args} -> {@code chain.getArgs()}</li>
- *   <li>legacy {@code param.thisObject} -> {@code chain.getThisObject()}</li>
- *   <li>legacy {@code param.method} -> {@code chain.getExecutable()}</li>
- * </ul>
  */
 public class HookUtils {
 
     private static final String TAG = "QQEnhancedBypass";
 
     private static XposedInterface ctx() {
-        return HookConfig.getXposed();
+        XposedInterface x = HookConfig.getXposed();
+        if (x == null) {
+            throw new IllegalStateException("HookConfig.init() has not been called yet");
+        }
+        return x;
     }
 
     // ------------------------------------------------------------------
@@ -61,6 +53,108 @@ public class HookUtils {
         } catch (Throwable t) {
             return false;
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Type-safety & command inspection helpers (pure Java, unit-testable)
+    // ------------------------------------------------------------------
+
+    /**
+     * Return the declared return type of the hooked executable, or {@code null}
+     * if the executable is a constructor or unavailable.
+     */
+    public static Class<?> getReturnType(Chain chain) {
+        if (chain == null) return null;
+        Member exec = chain.getExecutable();
+        if (exec instanceof Method) {
+            return ((Method) exec).getReturnType();
+        }
+        return null;
+    }
+
+    /**
+     * Return a type-safe zero/empty/null default value for {@code returnType},
+     * avoiding primitive-unboxing NullPointerException in hook interceptors.
+     */
+    public static Object defaultValueFor(Class<?> returnType) {
+        if (returnType == null || !returnType.isPrimitive() || returnType == void.class) {
+            return null;
+        }
+        if (returnType == boolean.class) return Boolean.FALSE;
+        if (returnType == int.class) return 0;
+        if (returnType == long.class) return 0L;
+        if (returnType == short.class) return (short) 0;
+        if (returnType == byte.class) return (byte) 0;
+        if (returnType == char.class) return '\0';
+        if (returnType == float.class) return 0f;
+        if (returnType == double.class) return 0d;
+        return null;
+    }
+
+    /**
+     * Extract a single normalized command string from a {@code Runtime.exec} /
+     * {@code ProcessBuilder} argument ({@code String}, {@code String[]}, or {@code List}).
+     */
+    public static String extractCommandString(Object arg) {
+        if (arg == null) return "";
+        if (arg instanceof String) {
+            return (String) arg;
+        }
+        if (arg instanceof String[]) {
+            String[] parts = (String[]) arg;
+            StringBuilder sb = new StringBuilder();
+            for (String part : parts) {
+                if (part == null) continue;
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(part);
+            }
+            return sb.toString();
+        }
+        if (arg instanceof List) {
+            StringBuilder sb = new StringBuilder();
+            for (Object part : (List<?>) arg) {
+                if (part == null) continue;
+                if (sb.length() > 0) sb.append(' ');
+                sb.append(part);
+            }
+            return sb.toString();
+        }
+        return arg.toString();
+    }
+
+    /**
+     * Return true when {@code command} is an unambiguous root/root-manager probe
+     * (safe to neutralize). Matches standalone {@code su} tokens and known paths
+     * rather than naive substring {@code "su"} (which falsely matches {@code dumpsys},
+     * {@code result}, {@code surface}, etc.).
+     */
+    public static boolean isRootProbeCommand(String command) {
+        if (command == null || command.isEmpty()) return false;
+        String s = command.toLowerCase(Locale.ROOT);
+        if (s.contains("magisk") || s.contains("supersu") || s.contains("superuser")
+                || s.contains("busybox") || s.contains("ksud")
+                || s.contains("which su") || s.contains("type su") || s.contains("command -v su")
+                || s.contains("/system/bin/su") || s.contains("/system/xbin/su")
+                || s.contains("/system/xbin/which") || s.contains("/sbin/su")
+                || s.contains("/su/bin") || s.contains("/data/local/su")
+                || (s.contains("mount") && s.contains("grep"))) {
+            return true;
+        }
+        // Standalone "su" token delimited by whitespace/shell separators (not "sudo" or "dumpsys").
+        int len = s.length();
+        for (int i = 0; i <= len - 2; i++) {
+            if (s.charAt(i) == 's' && s.charAt(i + 1) == 'u') {
+                boolean leftOk = (i == 0) || isCmdSeparator(s.charAt(i - 1));
+                boolean rightOk = (i + 2 == len) || isCmdSeparator(s.charAt(i + 2));
+                if (leftOk && rightOk) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isCmdSeparator(char c) {
+        return Character.isWhitespace(c) || c == '"' || c == '\''
+            || c == ';' || c == '|' || c == '&' || c == '/';
     }
 
     // ------------------------------------------------------------------
@@ -131,15 +225,19 @@ public class HookUtils {
         try {
             Class<?> clazz = findClass(className);
             int n = hookAllMethods(clazz, methodName, mode, hooker);
-            log("Hooked all methods (" + n + "): " + className + "." + methodName);
+            if (n > 0) {
+                log("Hooked all methods (" + n + "): " + className + "." + methodName);
+            } else {
+                log("No concrete methods found for: " + className + "." + methodName);
+            }
         } catch (Throwable t) {
             log("Failed to hook all methods: " + className + "." + methodName + " - " + t.getMessage());
         }
     }
 
     /**
-     * Hooks every method named {@code methodName} declared on {@code clazz} and its
-     * superclasses (including overrides), mirroring the legacy behaviour.
+     * Hooks every concrete method named {@code methodName} declared on {@code clazz}
+     * and its superclasses (including overrides), mirroring the legacy behaviour.
      *
      * @return the number of methods successfully hooked
      */
@@ -161,20 +259,25 @@ public class HookUtils {
     // ------------------------------------------------------------------
 
     /**
-     * Hook a resolved {@link java.lang.reflect.Member}, typically obtained from a
+     * Hook a resolved {@link Member}, typically obtained from a
      * DexKit {@code MethodData.getMethodInstance(classLoader)} lookup. Supports
      * methods (with exception mode) and constructors.
      */
-    public static void hookMember(java.lang.reflect.Member member, Hooker hooker) {
+    public static void hookMember(Member member, Hooker hooker) {
         hookMember(member, ExceptionMode.DEFAULT, hooker);
     }
 
-    public static void hookMember(java.lang.reflect.Member member, ExceptionMode mode, Hooker hooker) {
+    public static void hookMember(Member member, ExceptionMode mode, Hooker hooker) {
         try {
             if (member instanceof Method) {
-                ctx().hook((Method) member).setExceptionMode(mode).intercept(hooker);
+                Method m = (Method) member;
+                if (Modifier.isAbstract(m.getModifiers())) {
+                    log("Skipping abstract method: " + m);
+                    return;
+                }
+                ctx().hook(m).setExceptionMode(mode).intercept(hooker);
             } else if (member instanceof Constructor) {
-                ctx().hook((Constructor) member).intercept(hooker);
+                ctx().hook((Constructor<?>) member).intercept(hooker);
             } else {
                 throw new IllegalArgumentException("Not a method or constructor: " + member);
             }
@@ -222,12 +325,18 @@ public class HookUtils {
     }
 
     public static Object callMethod(Object obj, String methodName, Object... args) throws Exception {
+        if (obj == null) {
+            throw new NullPointerException("Target object is null for method: " + methodName);
+        }
         Method m = findMethodByArgs(obj.getClass(), methodName, args);
         m.setAccessible(true);
         return m.invoke(obj, args);
     }
 
     public static Object getObjectField(Object obj, String fieldName) throws Exception {
+        if (obj == null) {
+            throw new NullPointerException("Target object is null for field: " + fieldName);
+        }
         Field f = findField(obj.getClass(), fieldName);
         f.setAccessible(true);
         return f.get(obj);
@@ -253,11 +362,11 @@ public class HookUtils {
         ctx().hook(m).setExceptionMode(mode).intercept(hooker);
     }
 
-    /** First declared method with the given name, walking up to (and including) Object. */
+    /** First concrete declared method with the given name, walking up to (and including) Object. */
     private static Method findMethodByName(Class<?> clazz, String methodName) {
         for (Class<?> c = clazz; c != null; c = c.getSuperclass()) {
             for (Method m : c.getDeclaredMethods()) {
-                if (m.getName().equals(methodName)) {
+                if (m.getName().equals(methodName) && !Modifier.isAbstract(m.getModifiers())) {
                     m.setAccessible(true);
                     return m;
                 }
@@ -266,25 +375,27 @@ public class HookUtils {
         return null;
     }
 
-    /** Declared method with the given name + exact parameter types, walking the hierarchy. */
+    /** Concrete declared method with the given name + exact parameter types, walking the hierarchy. */
     private static Method findMethodExact(Class<?> clazz, String methodName, Class<?>[] types) {
         for (Class<?> c = clazz; c != null; c = c.getSuperclass()) {
             try {
                 Method m = c.getDeclaredMethod(methodName, types);
-                m.setAccessible(true);
-                return m;
+                if (!Modifier.isAbstract(m.getModifiers())) {
+                    m.setAccessible(true);
+                    return m;
+                }
             } catch (NoSuchMethodException ignored) {
             }
         }
         return null;
     }
 
-    /** All declared methods with the given name across the hierarchy (incl. overrides). */
+    /** All concrete declared methods with the given name across the hierarchy (incl. overrides). */
     private static List<Method> getMethodsByName(Class<?> clazz, String methodName) {
         List<Method> result = new ArrayList<>();
         for (Class<?> c = clazz; c != null; c = c.getSuperclass()) {
             for (Method m : c.getDeclaredMethods()) {
-                if (m.getName().equals(methodName)) {
+                if (m.getName().equals(methodName) && !Modifier.isAbstract(m.getModifiers())) {
                     m.setAccessible(true);
                     result.add(m);
                 }

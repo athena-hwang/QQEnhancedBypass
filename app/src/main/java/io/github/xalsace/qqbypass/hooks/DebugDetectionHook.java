@@ -21,9 +21,8 @@ public class DebugDetectionHook {
 
         hookDebuggerConnected();
         hookTracerPidChecks();
-        hookDebugProperties();
+        hookSystemProperties();
         hookApplicationInfo();
-        hookEmulatorDetection();
     }
 
     private static void hookDebuggerConnected() {
@@ -35,17 +34,17 @@ public class DebugDetectionHook {
 
     private static void hookTracerPidChecks() {
         // Hook BufferedReader.readLine for /proc/self/status TracerPid
-        HookUtils.hookMethod(BufferedReader.class, "readLine", chain -> {
+        HookUtils.hookMethod(BufferedReader.class, "readLine", new Class<?>[0], chain -> {
             String line = (String) chain.proceed();
             if (line != null && line.startsWith("TracerPid:")) {
                 // Always report not-being-traced
-                XposedEntry.log("Spoofed TracerPid to 0");
+                XposedEntry.logVerbose("Spoofed TracerPid to 0");
                 return "TracerPid:\t0";
             }
             return line;
         });
 
-        // TuringFD specific TracerPid checks
+        // TuringFD specific TracerPid checks (return-type guarded to avoid ClassCastException)
         String[] turingClasses = {
             "com.tencent.tfd.sdk.wxa.Blueberry",
             "com.tencent.turingcam.oqKCa",
@@ -53,44 +52,59 @@ public class DebugDetectionHook {
         };
         for (String className : turingClasses) {
             HookUtils.hookAllMethods(className, "b", chain -> {
-                // These methods check TracerPid -> return 0 (not debugging)
-                return 0;
+                Class<?> returnType = HookUtils.getReturnType(chain);
+                if (returnType == int.class || returnType == Integer.class) {
+                    return 0;
+                }
+                if (returnType == boolean.class || returnType == Boolean.class) {
+                    return false;
+                }
+                return chain.proceed();
             });
         }
     }
 
-    private static void hookDebugProperties() {
+    private static void hookSystemProperties() {
+        // Unified SystemProperties.get hook for both debug and emulator properties
+        // (avoids stacking duplicate hooks on hot SystemProperties.get calls).
         HookUtils.hookAllMethods("android.os.SystemProperties", "get", chain -> {
-            Object result = chain.proceed();
             List<Object> args = chain.getArgs();
             if (!args.isEmpty() && args.get(0) instanceof String) {
                 String key = (String) args.get(0);
                 if ("ro.debuggable".equals(key)) return "0";
-                else if ("ro.secure".equals(key)) return "1";
+                if ("ro.secure".equals(key)) return "1";
+                if ("ro.kernel.qemu".equals(key)) return "0";
+                if ("ro.product.device".equals(key)) {
+                    Object result = chain.proceed();
+                    if ("goldfish".equals(result) || "vbox86".equals(result)) {
+                        return "unknown";
+                    }
+                    return result;
+                }
             }
-            return result;
+            return chain.proceed();
         });
 
         HookUtils.hookAllMethods("android.os.SystemProperties", "getInt", chain -> {
-            Object result = chain.proceed();
             List<Object> args = chain.getArgs();
             if (!args.isEmpty() && args.get(0) instanceof String) {
                 String key = (String) args.get(0);
                 if ("ro.debuggable".equals(key)) return 0;
-                else if ("ro.secure".equals(key)) return 1;
+                if ("ro.secure".equals(key)) return 1;
+                if ("ro.kernel.qemu".equals(key)) return 0;
             }
-            return result;
+            return chain.proceed();
         });
 
         HookUtils.hookAllMethods("android.os.SystemProperties", "getBoolean", chain -> {
-            Object result = chain.proceed();
             List<Object> args = chain.getArgs();
             if (!args.isEmpty() && args.get(0) instanceof String) {
                 String key = (String) args.get(0);
                 if ("ro.debuggable".equals(key)) return false;
-                else if ("ro.secure".equals(key)) return true;
+                if ("ro.secure".equals(key)) return true;
+                if ("ro.kernel.qemu".equals(key)) return false;
             }
-            return result;
+            return chain.proceed();
         });
     }
 
@@ -98,27 +112,11 @@ public class DebugDetectionHook {
         // Remove FLAG_DEBUGGABLE from ApplicationInfo
         HookUtils.hookAllMethods("android.app.ApplicationPackageManager", "getApplicationInfo", chain -> {
             Object appInfo = chain.proceed();
-            if (appInfo != null) {
+            if (appInfo instanceof android.content.pm.ApplicationInfo) {
                 android.content.pm.ApplicationInfo info = (android.content.pm.ApplicationInfo) appInfo;
                 info.flags &= ~android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE;
             }
             return appInfo;
-        });
-    }
-
-    private static void hookEmulatorDetection() {
-        HookUtils.hookAllMethods("android.os.SystemProperties", "get", chain -> {
-            Object result = chain.proceed();
-            List<Object> args = chain.getArgs();
-            if (!args.isEmpty() && args.get(0) instanceof String) {
-                String key = (String) args.get(0);
-                if ("ro.kernel.qemu".equals(key)) return "0";
-                else if ("ro.product.device".equals(key)) {
-                    String r = (String) result;
-                    if ("goldfish".equals(r) || "vbox86".equals(r)) return "unknown";
-                }
-            }
-            return result;
         });
     }
 }

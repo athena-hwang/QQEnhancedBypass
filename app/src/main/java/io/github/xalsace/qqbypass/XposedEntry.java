@@ -47,7 +47,7 @@ public class XposedEntry extends XposedModule {
 
     // The process name is only exposed on ModuleLoadedParam, so capture it there
     // and reuse it for diagnostics in onPackageReady.
-    private static String processName = "?";
+    private static volatile String processName = "?";
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
@@ -76,7 +76,7 @@ public class XposedEntry extends XposedModule {
             log("External config load failed: " + t.getMessage());
         }
 
-        // Process gate: DexKitBridge.create() parses the whole ~112MB APK. QQ runs
+        // Process gate: DexKitBridge.create() parses the whole APK. QQ runs
         // several processes (main, :MSF, ...); parsing in every one caused a
         // memory/CPU spike that could get the process killed on cold start.
         // Only the main process runs DexKit; subprocesses keep the cheap
@@ -101,7 +101,7 @@ public class XposedEntry extends XposedModule {
             RuntimeMonitorHook.hook();      // Layer 6: runtime monitoring bypass
             QQ950PatchHook.hook();          // Layer 7: QQ 9.3.50 detection points (classExists-gated)
 
-            // === Dynamic Layer: DexKit-obfuscated detection points (main proc) ===
+            // === Dynamic Layer: DexKit-obfuscated detection points (main proc only) ===
             if (HookConfig.ENABLE_DYNAMIC_HOOKS) {
                 DexKitDetector.setEnabled(isMainProcess);
                 if (isMainProcess) {
@@ -109,11 +109,6 @@ public class XposedEntry extends XposedModule {
                 } else {
                     log("Dynamic layer: skipped in subprocess (static hooks only)");
                 }
-                DynamicRootDetectionHook.hook();
-                DynamicXposedDetectionHook.hook();
-                DynamicDeviceInfoHook.hook();
-                DynamicDebugDetectionHook.hook();
-                DynamicRuntimeMonitorHook.hook();
             } else {
                 DexKitDetector.setEnabled(false);
                 log("Dynamic layer: disabled by config");
@@ -125,8 +120,7 @@ public class XposedEntry extends XposedModule {
             UnifiedHookCoordinator.reportFinalProtectionLevelAsync();
 
         } catch (Throwable t) {
-            log("Error during hook initialization: " + t.getMessage());
-            t.printStackTrace();
+            logError("Error during hook initialization", t);
         }
     }
 
@@ -167,47 +161,35 @@ public class XposedEntry extends XposedModule {
     }
 
     /**
-     * Background DexKit bootstrap: wait for the app context, build the single
-     * shared bridge, then warm the detection caches so the Dynamic* hooks
-     * (which block on awaitReady) find results immediately.
+     * Single background DexKit bootstrap thread: waits for Application context
+     * (polling with backoff instead of a blind sleep), initializes the shared
+     * bridge once, warms detection caches, and installs all Dynamic* hooks
+     * without spawning 5 redundant threads or racing the scan cache.
      */
     private static void startDexKitScan() {
         new Thread(() -> {
             try {
                 log("=== DexKit: Starting dynamic scan ===");
-                Thread.sleep(3000); // Wait for app context
-
-                Context context = currentApplication();
+                Context context = awaitApplicationContext(10000);
                 if (context == null) {
-                    log("DexKit: no app context yet, giving up on dynamic layer");
+                    log("DexKit: no app context available after 10s, skipping dynamic layer");
                     return;
                 }
 
                 DexKitDetector.init(context);
+                if (!DexKitDetector.isReady()) {
+                    log("DexKit: bridge failed to initialize, skipping dynamic layer");
+                    return;
+                }
 
-                // Scan all detection points (populates the shared caches)
-                log("DexKit: Scanning Runtime.exec callers...");
+                // Warm the shared detection caches (each query is deduplicated via computeIfAbsent).
                 int runtimeExec = DexKitDetector.findRuntimeExecCallers().size();
-
-                log("DexKit: Scanning ProcessBuilder callers...");
                 int processBuilder = DexKitDetector.findProcessBuilderCallers().size();
-
-                log("DexKit: Scanning su path checkers...");
                 int suPath = DexKitDetector.findSuPathCheckers().size();
-
-                log("DexKit: Scanning package queries...");
                 int packageQuery = DexKitDetector.findSuspiciousPackageQueries().size();
-
-                log("DexKit: Scanning ArtMethod hook detectors...");
                 int artHook = DexKitDetector.findArtHookDetectors().size();
-
-                log("DexKit: Scanning /proc/self/maps readers...");
                 int mapsReader = DexKitDetector.findMapsReaders().size();
-
-                log("DexKit: Scanning wtlogin error handlers...");
                 int wtlogin = DexKitDetector.findWtloginErrorHandlers().size();
-
-                log("DexKit: Scanning QSec hook detectors...");
                 int qsec = DexKitDetector.findQSecHookDetectors().size();
 
                 log("=== DexKit Scan Complete ===");
@@ -220,16 +202,50 @@ public class XposedEntry extends XposedModule {
                 log("  Wtlogin handlers: " + wtlogin);
                 log("  QSec detectors: " + qsec);
 
-                // Keep DexKit alive for runtime queries
-                // DexKitDetector.release(); // Don't release yet - hooks may need it
+                // Install all dynamic hooks synchronously on this worker thread now that
+                // the shared bridge and caches are ready.
+                DynamicRootDetectionHook.installNow();
+                DynamicXposedDetectionHook.installNow();
+                DynamicDeviceInfoHook.installNow();
+                DynamicDebugDetectionHook.installNow();
+                DynamicRuntimeMonitorHook.installNow();
             } catch (Throwable e) {
-                log("DexKit scan failed: " + e.getMessage());
+                logError("DexKit scan failed", e);
+            } finally {
+                // Guarantee any external awaitReady() waiter is never stuck waiting for timeout.
+                DexKitDetector.finishInit();
             }
         }, "QQBypass-DexKit").start();
     }
 
+    private static Context awaitApplicationContext(int maxWaitMs) {
+        int waited = 0;
+        final int initialDelayMs = 1500;
+        final int stepMs = 500;
+        try {
+            Thread.sleep(initialDelayMs);
+            waited += initialDelayMs;
+            while (waited <= maxWaitMs) {
+                Context ctx = currentApplication();
+                if (ctx != null) return ctx;
+                Thread.sleep(stepMs);
+                waited += stepMs;
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        return currentApplication();
+    }
+
     public static void log(String message) {
         Log.i(TAG, message);
+    }
+
+    /** Log only when {@link HookConfig#VERBOSE_LOGGING} is enabled. */
+    public static void logVerbose(String message) {
+        if (HookConfig.VERBOSE_LOGGING) {
+            Log.i(TAG, message);
+        }
     }
 
     public static void logError(String message, Throwable t) {

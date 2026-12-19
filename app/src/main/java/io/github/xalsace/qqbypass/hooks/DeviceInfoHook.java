@@ -16,10 +16,10 @@ import io.github.xalsace.qqbypass.utils.HookUtils;
  */
 public class DeviceInfoHook {
 
-    private static String cachedImei = null;
-    private static String cachedDeviceId = null;
-    private static String cachedSerial = null;
-    private static String cachedAndroidId = null;
+    private static volatile String cachedImei = null;
+    private static volatile String cachedDeviceId = null;
+    private static volatile String cachedSerial = null;
+    private static volatile String cachedAndroidId = null;
 
     public static void hook() {
         if (!HookConfig.ENABLE_DEVICE_SPOOF) return;
@@ -48,89 +48,84 @@ public class DeviceInfoHook {
     }
 
     private static void hookTelephonyManager() {
-        // IMEI-family lookups share the imei cache.
-        for (String method : new String[]{"getImei", "getMeid"}) {
-            HookUtils.hookAllMethods("android.telephony.TelephonyManager", method, chain -> {
-                Object result = chain.proceed();
-                if (cachedImei != null) {
-                    return cachedImei;
-                }
-                // If null, let the real value pass through for consistency
-                return result;
+        // Only install spoofing hooks when a fake value is configured, avoiding
+        // unnecessary overhead on framework calls AND returning early before
+        // chain.proceed() to avoid Android 10+ SecurityException when spoofing.
+        if (cachedImei != null) {
+            for (String method : new String[]{"getImei", "getMeid"}) {
+                HookUtils.hookAllMethods("android.telephony.TelephonyManager", method, chain -> {
+                    String fake = cachedImei;
+                    return fake != null ? fake : chain.proceed();
+                });
+            }
+        }
+
+        if (cachedDeviceId != null) {
+            HookUtils.hookAllMethods("android.telephony.TelephonyManager", "getDeviceId", chain -> {
+                String fake = cachedDeviceId;
+                return fake != null ? fake : chain.proceed();
             });
         }
 
-        // getDeviceId is the legacy alias; it uses the dedicated cache which
-        // falls back to cachedImei (see initCachedValues), so a separately
-        // configured fake.deviceid stays consistent across all paths.
-        HookUtils.hookAllMethods("android.telephony.TelephonyManager", "getDeviceId", chain -> {
-            Object result = chain.proceed();
-            if (cachedDeviceId != null) {
-                return cachedDeviceId;
-            }
-            return result;
-        });
-
-        HookUtils.hookAllMethods("android.telephony.TelephonyManager", "getSimSerialNumber", chain -> {
-            Object result = chain.proceed();
-            if (cachedSerial != null) {
-                return cachedSerial;
-            }
-            return result;
-        });
+        if (cachedSerial != null) {
+            HookUtils.hookAllMethods("android.telephony.TelephonyManager", "getSimSerialNumber", chain -> {
+                String fake = cachedSerial;
+                return fake != null ? fake : chain.proceed();
+            });
+        }
     }
 
     private static void hookBuildSerial() {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (cachedSerial != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             HookUtils.hookMethod(Build.class, "getSerial", chain -> {
-                Object result = chain.proceed();
-                if (cachedSerial != null) {
-                    return cachedSerial;
-                }
-                return result;
+                String fake = cachedSerial;
+                return fake != null ? fake : chain.proceed();
             });
         }
     }
 
     private static void hookSystemProperties() {
+        if (cachedSerial == null) return;
         HookUtils.hookAllMethods("android.os.SystemProperties", "get", chain -> {
-            Object result = chain.proceed();
             List<Object> args = chain.getArgs();
             if (!args.isEmpty() && args.get(0) instanceof String) {
                 String key = (String) args.get(0);
-                if (("ro.boot.serialno".equals(key) || "gsm.serial".equals(key)) && cachedSerial != null) {
-                    return cachedSerial;
+                String fake = cachedSerial;
+                if (fake != null && ("ro.boot.serialno".equals(key) || "gsm.serial".equals(key))) {
+                    return fake;
                 }
             }
-            return result;
+            return chain.proceed();
         });
     }
 
     private static void hookAndroidId() {
-        // Nested class: the binary name uses '$' (Settings$Secure). The dotted
-        // form "android.provider.Settings.Secure" throws ClassNotFoundException in
-        // Class.forName, so the whole android_id spoof silently never installed.
+        if (cachedAndroidId == null) return;
+        // Inner class binary name must use '$' (Settings$Secure), not '.'!
         HookUtils.hookAllMethods("android.provider.Settings$Secure", "getString", chain -> {
-            Object result = chain.proceed();
             List<Object> args = chain.getArgs();
-            if (args.size() >= 2 && "android_id".equals(args.get(1)) && cachedAndroidId != null) {
-                return cachedAndroidId;
+            String fake = cachedAndroidId;
+            if (fake != null && args.size() >= 2 && "android_id".equals(args.get(1))) {
+                return fake;
             }
-            return result;
+            return chain.proceed();
         });
     }
 
     private static void hookPandoraMonitor() {
-        HookUtils.hookAllMethods("com.tencent.qmethod.pandoraex.monitor.DeviceInfoMonitor", "getImei", chain -> {
-            Object result = chain.proceed();
-            if (cachedImei != null) {
-                return cachedImei;
-            }
-            return result;
-        });
+        if (cachedImei != null) {
+            HookUtils.hookAllMethods("com.tencent.qmethod.pandoraex.monitor.DeviceInfoMonitor", "getImei", chain -> {
+                String fake = cachedImei;
+                return fake != null ? fake : chain.proceed();
+            });
+        }
 
         // MonitorReporter.report is void -> block by returning null without proceeding.
         HookUtils.hookAllMethods("com.tencent.qmethod.pandoraex.core.MonitorReporter", "report", chain -> {
+            Class<?> returnType = HookUtils.getReturnType(chain);
+            if (returnType != null && returnType.isPrimitive() && returnType != void.class) {
+                return HookUtils.defaultValueFor(returnType);
+            }
             return null;
         });
 
