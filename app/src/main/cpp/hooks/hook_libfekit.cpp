@@ -82,15 +82,19 @@ static char* fake_strstr(const char* haystack, const char* needle) {
 
     char* result = BYTEHOOK_CALL_PREV(fake_strstr, haystack, needle);
     if (result && needle) {
-        static constexpr const char* kSensitive[] = {
-            "lsposed", "xposed", "riru", "zygisk", "magisk", "frida",
-            "ksu", "kernelsu", "bytehook", "native-bypass", "xalsace",
-            nullptr
-        };
-        for (int i = 0; kSensitive[i]; ++i) {
-            if (strcasecmp(needle, kSensitive[i]) == 0) {
-                LOGD("Blocked strstr match: %s", needle);
-                return nullptr;
+        // Fast length + first-char reject: all sensitive markers are 3..13 chars.
+        size_t nlen = strlen(needle);
+        if (nlen >= 3 && nlen <= 13) {
+            static constexpr const char* kSensitive[] = {
+                "lsposed", "xposed", "riru", "zygisk", "magisk", "frida",
+                "ksu", "kernelsu", "bytehook", "native-bypass", "xalsace",
+                nullptr
+            };
+            for (int i = 0; kSensitive[i]; ++i) {
+                if (__builtin_expect(strcasecmp(needle, kSensitive[i]) == 0, 0)) {
+                    LOGD("Blocked strstr match: %s", needle);
+                    return nullptr;
+                }
             }
         }
     }

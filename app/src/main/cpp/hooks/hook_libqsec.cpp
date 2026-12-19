@@ -1,7 +1,6 @@
 #include "hook_libqsec.h"
 #include "../utils/log.h"
 #include <bytehook.h>
-#include <ctype.h>
 #include <dlfcn.h>
 #include <string.h>
 
@@ -13,23 +12,14 @@ static constexpr const char* kFakeLibcPath = "/system/lib64/libc.so";
 static constexpr const char* kFakeLibcPath = "/system/lib/libc.so";
 #endif
 
-static bool contains_icase(const char* haystack, const char* needle) {
-    if (!haystack || !needle || !*needle) return false;
-    const unsigned char first = static_cast<unsigned char>(tolower(static_cast<unsigned char>(*needle)));
-    for (const char* p = haystack; *p; ++p) {
-        if (static_cast<unsigned char>(tolower(static_cast<unsigned char>(*p))) == first) {
-            const char* h = p + 1;
-            const char* n = needle + 1;
-            while (*h && *n &&
-                   tolower(static_cast<unsigned char>(*h)) ==
-                   tolower(static_cast<unsigned char>(*n))) {
-                ++h;
-                ++n;
-            }
-            if (!*n) return true;
-        }
+// Single-pass stack-buffer lowercasing + Bionic SIMD strstr (zero heap allocation).
+static void to_lower_stack(const char* src, char* dst, size_t dst_size) {
+    size_t i = 0;
+    for (; src[i] && i < dst_size - 1; ++i) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        dst[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c);
     }
-    return false;
+    dst[i] = '\0';
 }
 
 static bool is_hook_lib_name(const char* name) {
@@ -39,8 +29,10 @@ static bool is_hook_lib_name(const char* name) {
         "riru", "zygisk", "native-bypass", "libdexkit", "xalsace",
         nullptr
     };
+    char lower[256];
+    to_lower_stack(name, lower, sizeof(lower));
     for (int i = 0; kMarkers[i]; ++i) {
-        if (contains_icase(name, kMarkers[i])) return true;
+        if (strstr(lower, kMarkers[i]) != nullptr) return true;
     }
     return false;
 }
@@ -52,8 +44,10 @@ static bool is_hook_symbol_name(const char* symbol) {
         "inlinehook", "xhook", "sandhook", "native_bypass",
         nullptr
     };
+    char lower[256];
+    to_lower_stack(symbol, lower, sizeof(lower));
     for (int i = 0; kMarkers[i]; ++i) {
-        if (contains_icase(symbol, kMarkers[i])) return true;
+        if (strstr(lower, kMarkers[i]) != nullptr) return true;
     }
     return false;
 }
@@ -64,7 +58,7 @@ static bool is_hook_symbol_name(const char* symbol) {
 static void* hooked_dlopen(const char* filename, int flag) {
     BYTEHOOK_STACK_SCOPE();
 
-    if (filename && is_hook_lib_name(filename)) {
+    if (__builtin_expect(filename != nullptr && is_hook_lib_name(filename), 0)) {
         LOGI("QSec dlopen blocked: %s", filename);
         return nullptr;
     }
@@ -77,7 +71,7 @@ static void* hooked_dlopen(const char* filename, int flag) {
 static void* hooked_dlsym(void* handle, const char* symbol) {
     BYTEHOOK_STACK_SCOPE();
 
-    if (symbol && is_hook_symbol_name(symbol)) {
+    if (__builtin_expect(symbol != nullptr && is_hook_symbol_name(symbol), 0)) {
         LOGI("QSec dlsym blocked: %s", symbol);
         return nullptr;
     }
@@ -91,7 +85,8 @@ static int hooked_dladdr(const void* addr, Dl_info* info) {
     BYTEHOOK_STACK_SCOPE();
 
     int ret = BYTEHOOK_CALL_PREV(hooked_dladdr, addr, info);
-    if (ret != 0 && info && info->dli_fname && is_hook_lib_name(info->dli_fname)) {
+    if (__builtin_expect(ret != 0 && info != nullptr && info->dli_fname != nullptr &&
+                         is_hook_lib_name(info->dli_fname), 0)) {
         LOGI("QSec dladdr spoofed: %s -> %s", info->dli_fname, kFakeLibcPath);
         info->dli_fname = kFakeLibcPath;
         info->dli_fbase = nullptr;
@@ -109,7 +104,6 @@ static int hooked_dladdr(const void* addr, Dl_info* info) {
 void install_qsec_hooks() {
     LOGI("Installing libQSec hooks (ByteHook)...");
 
-    // Hook dlopen (AUTOMATIC mode uses BYTEHOOK_STACK_SCOPE + BYTEHOOK_CALL_PREV)
     bytehook_stub_t stub = bytehook_hook_single(
         "libQSec.so",
         nullptr,
@@ -122,7 +116,6 @@ void install_qsec_hooks() {
         LOGE("Failed to hook libQSec dlopen");
     }
 
-    // Hook dlsym
     stub = bytehook_hook_single(
         "libQSec.so",
         nullptr,
@@ -135,7 +128,6 @@ void install_qsec_hooks() {
         LOGE("Failed to hook libQSec dlsym");
     }
 
-    // Hook dladdr
     stub = bytehook_hook_single(
         "libQSec.so",
         nullptr,

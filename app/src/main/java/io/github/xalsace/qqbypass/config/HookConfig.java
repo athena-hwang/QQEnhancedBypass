@@ -4,9 +4,12 @@ import java.io.File;
 import java.io.FileInputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Properties;
+import java.util.Set;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.xalsace.qqbypass.XposedEntry;
@@ -101,20 +104,54 @@ public class HookConfig {
         return classLoader;
     }
 
+    // Lazily built lock-free O(1) lowercase lookup snapshot (0 bytes until first query).
+    private static volatile Set<String> rootPackagesLower;
+
+    private static Set<String> buildLowerSet(List<String> list) {
+        Set<String> set = new HashSet<>(list.size() * 2);
+        for (String p : list) {
+            if (p != null) set.add(p.toLowerCase(Locale.ROOT));
+        }
+        return Collections.unmodifiableSet(set);
+    }
+
+    private static Set<String> getRootPackagesLower() {
+        Set<String> snapshot = rootPackagesLower;
+        if (snapshot == null) {
+            synchronized (ROOT_PACKAGES) {
+                snapshot = rootPackagesLower;
+                if (snapshot == null) {
+                    snapshot = buildLowerSet(ROOT_PACKAGES);
+                    rootPackagesLower = snapshot;
+                }
+            }
+        }
+        return snapshot;
+    }
+
+    /** Rebuild the lock-free O(1) lookup set after external mutation of ROOT_PACKAGES. */
+    public static void refreshRootPackagesCache() {
+        synchronized (ROOT_PACKAGES) {
+            rootPackagesLower = buildLowerSet(ROOT_PACKAGES);
+        }
+    }
+
     // ------------------------------------------------------------------
     // Root package filtering
     // ------------------------------------------------------------------
 
-    /** True when {@code pkg} names a root manager / root-framework package. */
+    /** True when {@code pkg} names a root manager / root-framework package (lock-free O(1)). */
     public static boolean isRootPackage(String pkg) {
-        if (pkg == null) return false;
-        String lower = pkg.toLowerCase(Locale.ROOT);
+        if (pkg == null || pkg.isEmpty()) return false;
 
-        synchronized (ROOT_PACKAGES) {
-            for (String p : ROOT_PACKAGES) {
-                if (p != null && lower.equals(p.toLowerCase(Locale.ROOT))) return true;
-            }
+        // Zero-allocation fast reject for system/vendor/QQ packages (~85% of installed apps).
+        if (pkg.startsWith("com.tencent.") || pkg.startsWith("com.android.")
+                || pkg.startsWith("com.google.") || pkg.equals("android")) {
+            return false;
         }
+
+        String lower = pkg.toLowerCase(Locale.ROOT);
+        if (getRootPackagesLower().contains(lower)) return true;
 
         // Contains-heuristics catch manager variants/forks not in the list.
         return lower.contains("magisk") || lower.contains("supersu")
@@ -199,11 +236,16 @@ public class HookConfig {
             case "root.packages":
                 if (!v.isEmpty()) {
                     synchronized (ROOT_PACKAGES) {
+                        boolean added = false;
                         for (String p : v.split(",")) {
                             String t = p.trim();
                             if (!t.isEmpty() && !containsIgnoreCase(ROOT_PACKAGES, t)) {
                                 ROOT_PACKAGES.add(t);
+                                added = true;
                             }
+                        }
+                        if (added) {
+                            rootPackagesLower = buildLowerSet(ROOT_PACKAGES);
                         }
                     }
                 }

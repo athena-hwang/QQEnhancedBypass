@@ -41,6 +41,7 @@ public class HookConfigTest {
                 HookConfig.ROOT_PACKAGES.remove(HookConfig.ROOT_PACKAGES.size() - 1);
             }
         }
+        HookConfig.refreshRootPackagesCache();
     }
 
     @Test

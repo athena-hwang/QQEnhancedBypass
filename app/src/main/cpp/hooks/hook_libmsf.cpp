@@ -26,7 +26,7 @@ static int hooked_memcmp_msfkernel(const void* a, const void* b, size_t n) {
     BYTEHOOK_STACK_SCOPE();
 
     int r = BYTEHOOK_CALL_PREV(hooked_memcmp_msfkernel, a, b, n);
-    if (r != 0 && n == 16) {
+    if (__builtin_expect(n == 16 && r != 0, 0)) {
         LOGI("Signature digest mismatch spoofed to match (libMSFKernel 16-byte compare)");
         native_stats_bump("signature");
         return 0;
@@ -38,7 +38,7 @@ static int hooked_memcmp_msfboot(const void* a, const void* b, size_t n) {
     BYTEHOOK_STACK_SCOPE();
 
     int r = BYTEHOOK_CALL_PREV(hooked_memcmp_msfboot, a, b, n);
-    if (r != 0 && n == 16) {
+    if (__builtin_expect(n == 16 && r != 0, 0)) {
         LOGI("Signature digest mismatch spoofed to match (libmsfbootV2 16-byte compare)");
         native_stats_bump("signature");
         return 0;

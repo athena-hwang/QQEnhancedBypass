@@ -24,8 +24,10 @@ public class RuntimeMonitorHook {
 
         XposedEntry.log("Initializing Runtime Monitor Bypass");
 
-        hookPandoraRuntimeMonitor();
-        hookCommandProcessors();
+        if (HookConfig.VERBOSE_LOGGING) {
+            hookPandoraRuntimeMonitor();
+            hookCommandProcessors();
+        }
         hookProcessBuilder();
     }
 
@@ -61,7 +63,7 @@ public class RuntimeMonitorHook {
     }
 
     private static void logCommandArgs(String tag, List<Object> args) {
-        if (args == null || args.isEmpty()) return;
+        if (!HookConfig.VERBOSE_LOGGING || args == null || args.isEmpty()) return;
         for (Object arg : args) {
             if (arg == null) continue;
             String s = HookUtils.extractCommandString(arg);
@@ -85,7 +87,7 @@ public class RuntimeMonitorHook {
             if (HookUtils.isRootProbeCommand(joined)) {
                 pb.command("/system/bin/sh", "-c", "exit 1");
                 XposedEntry.log("Neutralized ProcessBuilder root probe: " + joined);
-            } else if (isMonitoredCommand(joined)) {
+            } else if (HookConfig.VERBOSE_LOGGING && isMonitoredCommand(joined)) {
                 XposedEntry.logVerbose("ProcessBuilder command intercepted: " + joined);
             }
             return chain.proceed();

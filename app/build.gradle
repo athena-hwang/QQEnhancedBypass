@@ -57,6 +57,7 @@ android {
     buildTypes {
         release {
             minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             // Use custom signing when keystore.properties exists; otherwise fall
             // back to the built-in debug key so CI artifacts stay installable.

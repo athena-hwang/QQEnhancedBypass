@@ -1,15 +1,13 @@
 package io.github.xalsace.qqbypass.hooks;
 
-import org.luckypray.dexkit.result.MethodData;
-
 import java.lang.reflect.Member;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 
 import io.github.xalsace.qqbypass.XposedEntry;
 import io.github.xalsace.qqbypass.config.HookConfig;
 import io.github.xalsace.qqbypass.detector.DexKitDetector;
+import io.github.xalsace.qqbypass.detector.DexMethodRef;
 import io.github.xalsace.qqbypass.utils.HookUtils;
 
 /**
@@ -48,54 +46,39 @@ public class DynamicXposedDetectionHook {
     }
 
     private static void hookArtMethodDetectors() {
-        List<MethodData> artDetectors = DexKitDetector.findArtHookDetectors();
+        List<DexMethodRef> artDetectors = DexKitDetector.getMethodRefs(DexKitDetector.KEY_ART_HOOK);
         if (artDetectors.isEmpty()) {
-            XposedEntry.log("DynamicXposed: No ArtMethod detectors found by DexKit");
+            XposedEntry.logVerbose("DynamicXposed: No ArtMethod detectors found");
             return;
         }
 
         XposedEntry.log("DynamicXposed: Hooking " + artDetectors.size() + " ArtMethod detectors");
+        ClassLoader cl = HookConfig.getClassLoader();
 
-        for (MethodData methodData : artDetectors) {
+        for (DexMethodRef ref : artDetectors) {
             try {
-                String className = methodData.getClassName();
-                String methodName = methodData.getMethodName();
+                Member method = ref.resolve(cl);
+                if (method == null) continue;
 
-                Member method;
-                try {
-                    method = methodData.getMethodInstance(HookConfig.getClassLoader());
-                } catch (Throwable t) {
-                    continue;
-                }
-
-                // legacy afterHookedMethod neutralization -> proceed, then
-                // rewrite the returned value.
+                final String className = ref.className;
                 HookUtils.hookMember(method, chain -> {
                     Object result = chain.proceed();
-
-                    // If returns boolean (isHooked check), force false
                     if (result instanceof Boolean && (Boolean) result) {
-                        XposedEntry.log("ArtMethod detector neutralized: " + className);
+                        XposedEntry.logVerbose("ArtMethod detector neutralized: " + className);
                         return false;
                     }
-
-                    // If returns int (hook count), force 0
                     if (result instanceof Integer && (Integer) result > 0) {
-                        XposedEntry.log("ArtMethod hook count zeroed: " + className);
+                        XposedEntry.logVerbose("ArtMethod hook count zeroed: " + className);
                         return 0;
                     }
-
-                    // If returns List (hooked methods list), force empty
                     if (result instanceof List && !((List<?>) result).isEmpty()) {
-                        XposedEntry.log("ArtMethod hook list cleared: " + className);
+                        XposedEntry.logVerbose("ArtMethod hook list cleared: " + className);
                         return new ArrayList<>();
                     }
-
                     return result;
                 });
 
-                XposedEntry.log("Hooked ArtMethod detector: " + className + "." + methodName);
-
+                XposedEntry.logVerbose("Hooked ArtMethod detector: " + className + "." + ref.methodName);
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook ArtMethod detector: " + e.getMessage());
             }
@@ -103,57 +86,46 @@ public class DynamicXposedDetectionHook {
     }
 
     private static void hookMapsReaders() {
-        List<MethodData> mapsReaders = DexKitDetector.findMapsReaders();
+        List<DexMethodRef> mapsReaders = DexKitDetector.getMethodRefs(DexKitDetector.KEY_MAPS_READER);
         if (mapsReaders.isEmpty()) {
-            XposedEntry.log("DynamicXposed: No maps readers found by DexKit");
+            XposedEntry.logVerbose("DynamicXposed: No maps readers found");
             return;
         }
 
         XposedEntry.log("DynamicXposed: Hooking " + mapsReaders.size() + " /proc/self/maps readers");
+        ClassLoader cl = HookConfig.getClassLoader();
 
-        for (MethodData methodData : mapsReaders) {
+        for (DexMethodRef ref : mapsReaders) {
             try {
-                String className = methodData.getClassName();
-                String methodName = methodData.getMethodName();
+                Member method = ref.resolve(cl);
+                if (method == null) continue;
 
-                Member method;
-                try {
-                    method = methodData.getMethodInstance(HookConfig.getClassLoader());
-                } catch (Throwable t) {
-                    continue;
-                }
-
+                final String className = ref.className;
                 HookUtils.hookMember(method, chain -> {
                     Object result = chain.proceed();
-
-                    // If returns String (maps content), filter suspicious lines
                     if (result instanceof String) {
                         String filtered = filterMapsContent((String) result);
-                        if (!filtered.equals(result)) {
-                            XposedEntry.log("Maps reader output filtered: " + className);
+                        if (filtered != result) {
+                            XposedEntry.logVerbose("Maps reader output filtered: " + className);
                             return filtered;
                         }
                     }
-
-                    // If returns List<String> (maps lines), filter
                     if (result instanceof List) {
                         List<?> list = (List<?>) result;
                         if (!list.isEmpty() && list.get(0) instanceof String) {
                             @SuppressWarnings("unchecked")
                             List<String> lines = (List<String>) list;
                             List<String> filtered = filterMapsList(lines);
-                            if (filtered.size() != lines.size()) {
-                                XposedEntry.log("Maps reader list filtered: " + className);
+                            if (filtered != lines) {
+                                XposedEntry.logVerbose("Maps reader list filtered: " + className);
                                 return filtered;
                             }
                         }
                     }
-
                     return result;
                 });
 
-                XposedEntry.log("Hooked maps reader: " + className + "." + methodName);
-
+                XposedEntry.logVerbose("Hooked maps reader: " + className + "." + ref.methodName);
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook maps reader: " + e.getMessage());
             }
@@ -161,77 +133,87 @@ public class DynamicXposedDetectionHook {
     }
 
     private static void hookQSecDetectors() {
-        List<MethodData> qsecDetectors = DexKitDetector.findQSecHookDetectors();
+        List<DexMethodRef> qsecDetectors = DexKitDetector.getMethodRefs(DexKitDetector.KEY_QSEC_HOOK);
         if (qsecDetectors.isEmpty()) {
-            XposedEntry.log("DynamicXposed: No QSec detectors found by DexKit");
+            XposedEntry.logVerbose("DynamicXposed: No QSec detectors found");
             return;
         }
 
         XposedEntry.log("DynamicXposed: Hooking " + qsecDetectors.size() + " QSec hook detectors");
+        ClassLoader cl = HookConfig.getClassLoader();
 
-        for (MethodData methodData : qsecDetectors) {
+        for (DexMethodRef ref : qsecDetectors) {
             try {
-                String className = methodData.getClassName();
-                String methodName = methodData.getMethodName();
+                Member method = ref.resolve(cl);
+                if (method == null) continue;
 
-                Member method;
-                try {
-                    method = methodData.getMethodInstance(HookConfig.getClassLoader());
-                } catch (Throwable t) {
-                    continue;
-                }
-
+                final String className = ref.className;
                 HookUtils.hookMember(method, chain -> {
                     Object result = chain.proceed();
-
-                    // Neutralize positive detection results
                     if (result instanceof Boolean && (Boolean) result) {
-                        XposedEntry.log("QSec detector neutralized: " + className);
+                        XposedEntry.logVerbose("QSec detector neutralized: " + className);
                         return false;
                     }
-
                     if (result instanceof Integer && (Integer) result != 0) {
-                        XposedEntry.log("QSec detection code zeroed: " + className);
+                        XposedEntry.logVerbose("QSec detection code zeroed: " + className);
                         return 0;
                     }
-
                     return result;
                 });
 
-                XposedEntry.log("Hooked QSec detector: " + className + "." + methodName);
-
+                XposedEntry.logVerbose("Hooked QSec detector: " + className + "." + ref.methodName);
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook QSec detector: " + e.getMessage());
             }
         }
     }
 
+    /**
+     * Two-pass zero-allocation maps content filter: scans without calling
+     * {@code String.split()} so clean maps allocate 0 bytes and return the
+     * exact original {@code content} reference.
+     */
     public static String filterMapsContent(String content) {
         if (content == null || content.isEmpty()) return content;
 
-        boolean trailingNewline = content.endsWith("\n");
-        String[] lines = content.split("\n", -1);
-        int limit = trailingNewline ? lines.length - 1 : lines.length;
-        StringBuilder filtered = new StringBuilder(content.length());
+        // Fast first pass: check if ANY suspicious marker appears anywhere in content.
+        if (!isSuspiciousMapLine(content)) {
+            return content;
+        }
+
+        int len = content.length();
+        StringBuilder filtered = new StringBuilder(len);
+        int start = 0;
         boolean removed = false;
 
-        for (int i = 0; i < limit; i++) {
-            String line = lines[i];
+        while (start < len) {
+            int nl = content.indexOf('\n', start);
+            int lineEnd = (nl >= 0) ? nl : len;
+            boolean hasNl = (nl >= 0);
+
+            String line = content.substring(start, lineEnd);
             if (isSuspiciousMapLine(line)) {
                 removed = true;
             } else {
-                if (filtered.length() > 0) filtered.append('\n');
-                filtered.append(line);
+                filtered.append(content, start, lineEnd);
+                if (hasNl) filtered.append('\n');
             }
+            start = hasNl ? (nl + 1) : len;
         }
-        if (!removed) return content;
-        if (trailingNewline && filtered.length() > 0) {
-            filtered.append('\n');
-        }
-        return filtered.toString();
+        return removed ? filtered.toString() : content;
     }
 
     private static List<String> filterMapsList(List<String> lines) {
+        // Two-pass zero-allocation fast path when no line is suspicious.
+        boolean any = false;
+        for (int i = 0, n = lines.size(); i < n; i++) {
+            if (isSuspiciousMapLine(lines.get(i))) {
+                any = true;
+                break;
+            }
+        }
+        if (!any) return lines;
+
         List<String> filtered = new ArrayList<>(lines.size());
         for (String line : lines) {
             if (!isSuspiciousMapLine(line)) {
@@ -242,16 +224,20 @@ public class DynamicXposedDetectionHook {
     }
 
     public static boolean isSuspiciousMapLine(String line) {
-        if (line == null) return false;
-        String lower = line.toLowerCase(Locale.ROOT);
-
-        return lower.contains("xposed") || lower.contains("lsposed")
-            || lower.contains("edxposed") || lower.contains("magisk")
-            || lower.contains("zygisk") || lower.contains("riru")
-            || lower.contains("frida") || lower.contains("substrate")
-            || lower.contains("/data/adb") || lower.contains("shamiko")
-            // Filter our own module + native dependencies
-            || lower.contains("xalsace") || lower.contains("libnative-bypass")
-            || lower.contains("libbytehook") || lower.contains("libdexkit");
+        if (line == null || line.length() < 4) return false;
+        return HookUtils.containsIgnoreCase(line, "xposed")
+            || HookUtils.containsIgnoreCase(line, "lsposed")
+            || HookUtils.containsIgnoreCase(line, "edxposed")
+            || HookUtils.containsIgnoreCase(line, "magisk")
+            || HookUtils.containsIgnoreCase(line, "zygisk")
+            || HookUtils.containsIgnoreCase(line, "riru")
+            || HookUtils.containsIgnoreCase(line, "frida")
+            || HookUtils.containsIgnoreCase(line, "substrate")
+            || HookUtils.containsIgnoreCase(line, "/data/adb")
+            || HookUtils.containsIgnoreCase(line, "shamiko")
+            || HookUtils.containsIgnoreCase(line, "xalsace")
+            || HookUtils.containsIgnoreCase(line, "libnative-bypass")
+            || HookUtils.containsIgnoreCase(line, "libbytehook")
+            || HookUtils.containsIgnoreCase(line, "libdexkit");
     }
 }

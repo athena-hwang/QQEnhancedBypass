@@ -30,7 +30,6 @@ public class DeviceInfoHook {
 
         hookTelephonyManager();
         hookBuildSerial();
-        hookSystemProperties();
         hookAndroidId();
 
         hookPandoraMonitor();
@@ -84,20 +83,8 @@ public class DeviceInfoHook {
         }
     }
 
-    private static void hookSystemProperties() {
-        if (cachedSerial == null) return;
-        HookUtils.hookAllMethods("android.os.SystemProperties", "get", chain -> {
-            List<Object> args = chain.getArgs();
-            if (!args.isEmpty() && args.get(0) instanceof String) {
-                String key = (String) args.get(0);
-                String fake = cachedSerial;
-                if (fake != null && ("ro.boot.serialno".equals(key) || "gsm.serial".equals(key))) {
-                    return fake;
-                }
-            }
-            return chain.proceed();
-        });
-    }
+    // NOTE: SystemProperties.get("ro.boot.serialno" / "gsm.serial") is
+    // consolidated in FrameworkHotPathHook to avoid stacking duplicate hooks.
 
     private static void hookAndroidId() {
         if (cachedAndroidId == null) return;

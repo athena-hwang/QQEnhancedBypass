@@ -123,6 +123,42 @@ public class HookUtils {
     }
 
     /**
+     * Zero-allocation case-insensitive substring check where {@code lowerNeedle}
+     * MUST already be lowercase ASCII. Avoids allocating a temporary lowercased
+     * copy of {@code haystack} on hot paths (stack traces, maps lines, paths).
+     */
+    public static boolean containsIgnoreCase(String haystack, String lowerNeedle) {
+        if (haystack == null || lowerNeedle == null) return false;
+        int nLen = lowerNeedle.length();
+        int hLen = haystack.length();
+        if (nLen == 0) return true;
+        if (nLen > hLen) return false;
+
+        char firstLower = lowerNeedle.charAt(0);
+        char firstUpper = (firstLower >= 'a' && firstLower <= 'z')
+            ? (char) (firstLower - 32) : firstLower;
+        int max = hLen - nLen;
+
+        for (int i = 0; i <= max; i++) {
+            char c = haystack.charAt(i);
+            if (c != firstLower && c != firstUpper) continue;
+
+            int j = 1;
+            while (j < nLen) {
+                char hc = haystack.charAt(i + j);
+                char nc = lowerNeedle.charAt(j);
+                if (hc != nc) {
+                    if (hc >= 'A' && hc <= 'Z') hc = (char) (hc + 32);
+                    if (hc != nc) break;
+                }
+                j++;
+            }
+            if (j == nLen) return true;
+        }
+        return false;
+    }
+
+    /**
      * Return true when {@code command} is an unambiguous root/root-manager probe
      * (safe to neutralize). Matches standalone {@code su} tokens and known paths
      * rather than naive substring {@code "su"} (which falsely matches {@code dumpsys},

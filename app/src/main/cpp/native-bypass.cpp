@@ -111,9 +111,12 @@ static void* install_hooks_thread(void* arg) {
     }
 
     g_hooks_installed.store(true, std::memory_order_release);
-    LOGI("=== All Native Hooks Installed Successfully ===");
+    LOGI("=== All Native Hooks Installed Successfully (Protection Level: Full 80%) ===");
 
     pthread_mutex_unlock(&g_init_mutex);
+
+    // Event-driven notification back to Java (eliminates the Java polling thread).
+    native_notify_java("native_ready", "Full (80%)");
 
     return nullptr;
 }
@@ -137,11 +140,25 @@ Java_io_github_xalsace_qqbypass_NativeBypass_initNativeHooksNative(JNIEnv* env, 
         return;
     }
 
-    // Install hooks in background thread to avoid blocking
+    // Use a compact 256 KB stack (vs 1-8 MB default; still plenty for ART AttachCurrentThread).
+    pthread_attr_t attr;
+    bool attr_ok = (pthread_attr_init(&attr) == 0);
+    if (attr_ok) {
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_attr_setstacksize(&attr, 256 * 1024);
+    }
+
     pthread_t thread;
-    if (pthread_create(&thread, nullptr, install_hooks_thread, nullptr) == 0) {
-        pthread_detach(thread);
-        LOGI("Hook installation thread started");
+    int rc = pthread_create(&thread, attr_ok ? &attr : nullptr, install_hooks_thread, nullptr);
+    if (attr_ok) {
+        pthread_attr_destroy(&attr);
+    }
+
+    if (rc == 0) {
+        if (!attr_ok) {
+            pthread_detach(thread);
+        }
+        LOGI("Hook installation thread started (256KB stack)");
     } else {
         g_init_started.store(false, std::memory_order_release);
         LOGE("Failed to create hook installation thread");

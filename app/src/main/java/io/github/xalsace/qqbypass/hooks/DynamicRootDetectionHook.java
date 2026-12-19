@@ -2,8 +2,6 @@ package io.github.xalsace.qqbypass.hooks;
 
 import android.content.pm.PackageManager;
 
-import org.luckypray.dexkit.result.MethodData;
-
 import java.lang.reflect.Member;
 import java.lang.reflect.Method;
 import java.util.List;
@@ -13,6 +11,7 @@ import io.github.libxposed.api.XposedInterface.ExceptionMode;
 import io.github.xalsace.qqbypass.XposedEntry;
 import io.github.xalsace.qqbypass.config.HookConfig;
 import io.github.xalsace.qqbypass.detector.DexKitDetector;
+import io.github.xalsace.qqbypass.detector.DexMethodRef;
 import io.github.xalsace.qqbypass.utils.HookUtils;
 
 /**
@@ -54,41 +53,31 @@ public class DynamicRootDetectionHook {
     }
 
     private static void hookSuPathCheckers() {
-        List<MethodData> suCheckers = DexKitDetector.findSuPathCheckers();
+        List<DexMethodRef> suCheckers = DexKitDetector.getMethodRefs(DexKitDetector.KEY_SU_PATH);
         if (suCheckers.isEmpty()) {
-            XposedEntry.log("DynamicRoot: No su path checkers found by DexKit");
+            XposedEntry.logVerbose("DynamicRoot: No su path checkers found");
             return;
         }
 
         XposedEntry.log("DynamicRoot: Hooking " + suCheckers.size() + " su path checkers");
+        ClassLoader cl = HookConfig.getClassLoader();
 
-        for (MethodData methodData : suCheckers) {
+        for (DexMethodRef ref : suCheckers) {
             try {
-                String className = methodData.getClassName();
-                String methodName = methodData.getMethodName();
+                Member method = ref.resolve(cl);
+                if (method == null) continue;
 
-                Member method;
-                try {
-                    method = methodData.getMethodInstance(HookConfig.getClassLoader());
-                } catch (Throwable t) {
-                    continue;
-                }
-
-                // legacy afterHookedMethod + setResult(false) -> proceed, then
-                // override the result in the returned value.
+                final String className = ref.className;
                 HookUtils.hookMember(method, chain -> {
                     Object result = chain.proceed();
-
-                    // If method returns boolean (isRooted check), force false
                     if (result instanceof Boolean && (Boolean) result) {
-                        XposedEntry.log("Su path checker neutralized: " + className);
+                        XposedEntry.logVerbose("Su path checker neutralized: " + className);
                         return false;
                     }
                     return result;
                 });
 
-                XposedEntry.log("Hooked su path checker: " + className + "." + methodName);
-
+                XposedEntry.logVerbose("Hooked su path checker: " + className + "." + ref.methodName);
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook su checker: " + e.getMessage());
             }
@@ -96,31 +85,21 @@ public class DynamicRootDetectionHook {
     }
 
     private static void hookPackageQueries() {
-        List<MethodData> packageQueries = DexKitDetector.findSuspiciousPackageQueries();
+        List<DexMethodRef> packageQueries = DexKitDetector.getMethodRefs(DexKitDetector.KEY_PACKAGE_QUERY);
         if (packageQueries.isEmpty()) {
-            XposedEntry.log("DynamicRoot: No package queries found by DexKit");
+            XposedEntry.logVerbose("DynamicRoot: No package queries found");
             return;
         }
 
         XposedEntry.log("DynamicRoot: Hooking " + packageQueries.size() + " package queries");
+        ClassLoader cl = HookConfig.getClassLoader();
 
-        for (MethodData methodData : packageQueries) {
+        for (DexMethodRef ref : packageQueries) {
             try {
-                String className = methodData.getClassName();
-                String methodName = methodData.getMethodName();
+                Member method = ref.resolve(cl);
+                if (method == null) continue;
 
-                Member method;
-                try {
-                    method = methodData.getMethodInstance(HookConfig.getClassLoader());
-                } catch (Throwable t) {
-                    continue;
-                }
-
-                // Only throw NameNotFoundException if the target method actually declares it;
-                // otherwise an undeclared checked exception can crash callers. For wrapper
-                // methods that catch NameNotFoundException internally and return boolean,
-                // let the framework-level PackageManager hook hide the package and neutralize
-                // any Boolean.TRUE return value.
+                final String className = ref.className;
                 if (declaresException(method, PackageManager.NameNotFoundException.class)) {
                     HookUtils.hookMember(method, ExceptionMode.PASSTHROUGH, chain -> {
                         for (Object arg : chain.getArgs()) {
@@ -142,8 +121,7 @@ public class DynamicRootDetectionHook {
                     });
                 }
 
-                XposedEntry.logVerbose("Hooked package query: " + className + "." + methodName);
-
+                XposedEntry.logVerbose("Hooked package query: " + className + "." + ref.methodName);
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook package query: " + e.getMessage());
             }

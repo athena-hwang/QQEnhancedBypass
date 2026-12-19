@@ -33,11 +33,15 @@ target_link_libraries(
     android
 )
 
-# Compiler flags
+# Compiler flags: zero STL/exceptions/RTTI + optimize for speed and minimal footprint
 target_compile_options(native-bypass PRIVATE
     -std=c++17
     -Wall
     -Wextra
+    $<$<NOT:$<CONFIG:Debug>>:-O2>
+    -fno-exceptions
+    -fno-rtti
+    -fomit-frame-pointer
     -fvisibility=hidden
     -ffunction-sections
     -fdata-sections
@@ -46,4 +50,5 @@ target_compile_options(native-bypass PRIVATE
 # Linker flags
 target_link_options(native-bypass PRIVATE
     -Wl,--gc-sections
+    -Wl,--icf=safe
 )

@@ -1,13 +1,12 @@
 package io.github.xalsace.qqbypass.hooks;
 
-import org.luckypray.dexkit.result.MethodData;
-
 import java.lang.reflect.Member;
 import java.util.List;
 
 import io.github.xalsace.qqbypass.XposedEntry;
 import io.github.xalsace.qqbypass.config.HookConfig;
 import io.github.xalsace.qqbypass.detector.DexKitDetector;
+import io.github.xalsace.qqbypass.detector.DexMethodRef;
 import io.github.xalsace.qqbypass.utils.HookUtils;
 
 /**
@@ -50,13 +49,12 @@ public class DynamicDeviceInfoHook {
 
     private static void hookDeviceInfoReaders() {
         try {
-            List<MethodData> imeiReaders = DexKitDetector.findImeiReaders();
-            List<MethodData> androidIdReaders = DexKitDetector.findAndroidIdReaders();
-            List<MethodData> serialReaders = DexKitDetector.findSerialReaders();
+            List<DexMethodRef> imeiReaders = DexKitDetector.getMethodRefs(DexKitDetector.KEY_IMEI_READERS);
+            List<DexMethodRef> androidIdReaders = DexKitDetector.getMethodRefs(DexKitDetector.KEY_ANDROID_ID_READERS);
+            List<DexMethodRef> serialReaders = DexKitDetector.getMethodRefs(DexKitDetector.KEY_SERIAL_READERS);
 
-            XposedEntry.log("DynamicDevice: Found " + imeiReaders.size() + " IMEI readers");
-            XposedEntry.log("DynamicDevice: Found " + androidIdReaders.size() + " Android ID readers");
-            XposedEntry.log("DynamicDevice: Found " + serialReaders.size() + " Serial readers");
+            XposedEntry.logVerbose("DynamicDevice: Found " + imeiReaders.size() + " IMEI, "
+                + androidIdReaders.size() + " AndroidID, " + serialReaders.size() + " Serial readers");
 
             hookDeviceReaderList(imeiReaders, "IMEI");
             hookDeviceReaderList(androidIdReaders, "AndroidID");
@@ -68,31 +66,24 @@ public class DynamicDeviceInfoHook {
         }
     }
 
-    private static void hookDeviceReaderList(List<MethodData> readers, String type) {
-        for (MethodData methodData : readers) {
+    private static void hookDeviceReaderList(List<DexMethodRef> readers, String type) {
+        if (readers.isEmpty()) return;
+        ClassLoader cl = HookConfig.getClassLoader();
+        for (DexMethodRef ref : readers) {
             try {
-                String className = methodData.getClassName();
-                String methodName = methodData.getMethodName();
+                Member method = ref.resolve(cl);
+                if (method == null) continue;
 
-                Member method;
-                try {
-                    method = methodData.getMethodInstance(HookConfig.getClassLoader());
-                } catch (Throwable t) {
-                    continue;
-                }
-
-                // legacy afterHookedMethod monitor-only -> proceed, log, return
+                final String className = ref.className;
                 HookUtils.hookMember(method, chain -> {
                     Object result = chain.proceed();
-                    // Monitor but don't modify - just log cross-validation attempts
                     if (result != null && HookConfig.VERBOSE_LOGGING) {
-                        XposedEntry.log("Device info read (" + type + "): " + className);
+                        XposedEntry.logVerbose("Device info read (" + type + "): " + className);
                     }
                     return result;
                 });
 
-                XposedEntry.log("Hooked " + type + " reader: " + className + "." + methodName);
-
+                XposedEntry.logVerbose("Hooked " + type + " reader: " + className + "." + ref.methodName);
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook " + type + " reader: " + e.getMessage());
             }

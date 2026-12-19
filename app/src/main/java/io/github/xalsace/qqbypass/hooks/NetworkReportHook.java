@@ -1,5 +1,6 @@
 package io.github.xalsace.qqbypass.hooks;
 
+import java.lang.reflect.Method;
 import java.util.List;
 
 import io.github.xalsace.qqbypass.XposedEntry;
@@ -23,6 +24,14 @@ public class NetworkReportHook {
         "trpc.ilive_cdn.report",
         "OidbSvc.0xd79"  // Device report
     };
+
+    // Cached reflection Method handles to avoid scanning getDeclaredMethods()
+    // on every single network packet sent by QQ.
+    private static volatile Class<?> cachedMsgClass;
+    private static volatile Method cachedGetServiceCmd;
+    private static volatile Method cachedGetRequestSsoSeq;
+    private static volatile Method cachedChannelMgrGetInstance;
+    private static volatile Method cachedChannelMgrOnReceive;
 
     public static void hook() {
         if (!HookConfig.ENABLE_NETWORK_INTERCEPT) return;
@@ -60,12 +69,21 @@ public class NetworkReportHook {
 
                     XposedEntry.log("Blocked ChannelProxyExt: " + command);
 
-                    // Inject fake response
+                    // Inject fake response using cached reflection handles
                     try {
-                        Object channelManager = HookUtils.callStaticMethod(
-                            HookUtils.findClass("com.tencent.mobileqq.channel.ChannelManager"), "getInstance");
-                        HookUtils.callMethod(channelManager, "onNativeReceive",
-                            command, new byte[0], 0L);
+                        Method getInst = cachedChannelMgrGetInstance;
+                        Method onRecv = cachedChannelMgrOnReceive;
+                        if (getInst == null || onRecv == null) {
+                            Class<?> mgrCls = HookUtils.findClass("com.tencent.mobileqq.channel.ChannelManager");
+                            getInst = mgrCls.getMethod("getInstance");
+                            onRecv = mgrCls.getMethod("onNativeReceive", String.class, byte[].class, long.class);
+                            cachedChannelMgrGetInstance = getInst;
+                            cachedChannelMgrOnReceive = onRecv;
+                        }
+                        Object channelManager = getInst.invoke(null);
+                        if (channelManager != null) {
+                            onRecv.invoke(channelManager, command, new byte[0], 0L);
+                        }
                     } catch (Throwable t) {
                         // Ignore if injection fails
                     }
@@ -84,26 +102,17 @@ public class NetworkReportHook {
             if (args.isEmpty() || args.get(0) == null) return chain.proceed();
 
             Object toServiceMsg = args.get(0);
-            Object cmdObj = HookUtils.callMethod(toServiceMsg, "getServiceCmd");
-            String command = cmdObj == null ? null : cmdObj.toString();
+            String command = getServiceCmdFast(toServiceMsg);
 
             if (shouldBlock(command)) {
                 // Type-safe block: only override the result for int/long/void returns.
                 Class<?> returnType = HookUtils.getReturnType(chain);
                 if (returnType == int.class) {
-                    int seq = 0;
-                    try {
-                        Object seqObj = HookUtils.callMethod(toServiceMsg, "getRequestSsoSeq");
-                        if (seqObj instanceof Number) seq = ((Number) seqObj).intValue();
-                    } catch (Throwable ignored) { }
+                    int seq = getRequestSsoSeqFast(toServiceMsg);
                     XposedEntry.log("Blocked MsfCore: " + command);
                     return seq;
                 } else if (returnType == long.class) {
-                    long seq = 0L;
-                    try {
-                        Object seqObj = HookUtils.callMethod(toServiceMsg, "getRequestSsoSeq");
-                        if (seqObj instanceof Number) seq = ((Number) seqObj).longValue();
-                    } catch (Throwable ignored) { }
+                    long seq = getRequestSsoSeqFast(toServiceMsg);
                     XposedEntry.log("Blocked MsfCore: " + command);
                     return seq;
                 } else if (returnType == void.class) {
@@ -117,6 +126,40 @@ public class NetworkReportHook {
             }
             return chain.proceed();
         });
+    }
+
+    private static String getServiceCmdFast(Object toServiceMsg) {
+        try {
+            Class<?> cls = toServiceMsg.getClass();
+            Method m = cachedGetServiceCmd;
+            if (m == null || cachedMsgClass != cls) {
+                m = cls.getMethod("getServiceCmd");
+                m.setAccessible(true);
+                cachedGetServiceCmd = m;
+                cachedGetRequestSsoSeq = null;
+                cachedMsgClass = cls;
+            }
+            Object cmdObj = m.invoke(toServiceMsg);
+            return cmdObj instanceof String ? (String) cmdObj : (cmdObj != null ? cmdObj.toString() : null);
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static int getRequestSsoSeqFast(Object toServiceMsg) {
+        try {
+            Class<?> cls = toServiceMsg.getClass();
+            Method m = cachedGetRequestSsoSeq;
+            if (m == null || cachedMsgClass != cls) {
+                m = cls.getMethod("getRequestSsoSeq");
+                m.setAccessible(true);
+                cachedGetRequestSsoSeq = m;
+            }
+            Object seqObj = m.invoke(toServiceMsg);
+            return seqObj instanceof Number ? ((Number) seqObj).intValue() : 0;
+        } catch (Throwable t) {
+            return 0;
+        }
     }
 
     private static void hookTuringFD() {
@@ -145,8 +188,16 @@ public class NetworkReportHook {
     }
 
     private static boolean shouldBlock(String command) {
-        if (command == null) return false;
-
+        if (command == null || command.length() < 13) return false;
+        char c0 = command.charAt(0);
+        if (c0 == 't' && command.startsWith("trpc.")) {
+            return command.startsWith("trpc.o3.report")
+                || command.startsWith("trpc.o3.mobile_security")
+                || command.startsWith("trpc.ilive_cdn.report");
+        }
+        if (c0 == 'O' && command.startsWith("OidbSvc.")) {
+            return command.startsWith("OidbSvc.0xd79");
+        }
         for (String blockCmd : BLOCK_COMMANDS) {
             if (command.contains(blockCmd)) {
                 return true;

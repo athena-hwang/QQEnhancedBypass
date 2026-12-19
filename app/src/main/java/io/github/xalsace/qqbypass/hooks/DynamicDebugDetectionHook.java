@@ -1,14 +1,12 @@
 package io.github.xalsace.qqbypass.hooks;
 
-import org.luckypray.dexkit.result.MethodData;
-
 import java.lang.reflect.Member;
 import java.util.List;
-import java.util.Locale;
 
 import io.github.xalsace.qqbypass.XposedEntry;
 import io.github.xalsace.qqbypass.config.HookConfig;
 import io.github.xalsace.qqbypass.detector.DexKitDetector;
+import io.github.xalsace.qqbypass.detector.DexMethodRef;
 import io.github.xalsace.qqbypass.utils.HookUtils;
 
 /**
@@ -49,11 +47,11 @@ public class DynamicDebugDetectionHook {
 
     private static void hookDebugCheckers() {
         try {
-            List<MethodData> debugCheckers = DexKitDetector.findDebugCheckers();
-            List<MethodData> tracerPidReaders = DexKitDetector.findTracerPidReaders();
+            List<DexMethodRef> debugCheckers = DexKitDetector.getMethodRefs(DexKitDetector.KEY_DEBUG_CHECKERS);
+            List<DexMethodRef> tracerPidReaders = DexKitDetector.getMethodRefs(DexKitDetector.KEY_TRACER_PID);
 
-            XposedEntry.log("DynamicDebug: Found " + debugCheckers.size() + " debug checkers");
-            XposedEntry.log("DynamicDebug: Found " + tracerPidReaders.size() + " TracerPid readers");
+            XposedEntry.log("DynamicDebug: Found " + debugCheckers.size() + " debug checkers, "
+                + tracerPidReaders.size() + " TracerPid readers");
 
             hookCheckerList(debugCheckers, "Debug");
             hookCheckerList(tracerPidReaders, "TracerPid");
@@ -66,7 +64,7 @@ public class DynamicDebugDetectionHook {
 
     private static void hookEmulatorCheckers() {
         try {
-            List<MethodData> emulatorCheckers = DexKitDetector.findEmulatorCheckers();
+            List<DexMethodRef> emulatorCheckers = DexKitDetector.getMethodRefs(DexKitDetector.KEY_EMULATOR_CHECKERS);
             XposedEntry.log("DynamicDebug: Found " + emulatorCheckers.size() + " emulator checkers");
 
             hookCheckerList(emulatorCheckers, "Emulator");
@@ -76,50 +74,36 @@ public class DynamicDebugDetectionHook {
         }
     }
 
-    private static void hookCheckerList(List<MethodData> checkers, String type) {
-        for (MethodData methodData : checkers) {
+    private static void hookCheckerList(List<DexMethodRef> checkers, String type) {
+        if (checkers.isEmpty()) return;
+        ClassLoader cl = HookConfig.getClassLoader();
+        for (DexMethodRef ref : checkers) {
             try {
-                String className = methodData.getClassName();
-                String methodName = methodData.getMethodName();
+                Member method = ref.resolve(cl);
+                if (method == null) continue;
 
-                Member method;
-                try {
-                    method = methodData.getMethodInstance(HookConfig.getClassLoader());
-                } catch (Throwable t) {
-                    continue;
-                }
-
-                // legacy afterHookedMethod neutralization -> proceed, then
-                // rewrite the returned value.
+                final String className = ref.className;
                 HookUtils.hookMember(method, chain -> {
                     Object result = chain.proceed();
-
-                    // Neutralize positive detection results
                     if (result instanceof Boolean && (Boolean) result) {
-                        XposedEntry.log(type + " checker neutralized: " + className);
+                        XposedEntry.logVerbose(type + " checker neutralized: " + className);
                         return false;
                     }
-
-                    // Neutralize non-zero detection codes
                     if (result instanceof Integer && (Integer) result != 0) {
-                        XposedEntry.log(type + " detection code zeroed: " + className);
+                        XposedEntry.logVerbose(type + " detection code zeroed: " + className);
                         return 0;
                     }
-
-                    // Clear detection result strings
                     if (result instanceof String) {
                         String str = (String) result;
                         if (isSuspiciousString(str)) {
-                            XposedEntry.log(type + " result string cleared: " + className);
+                            XposedEntry.logVerbose(type + " result string cleared: " + className);
                             return "";
                         }
                     }
-
                     return result;
                 });
 
-                XposedEntry.log("Hooked " + type + " checker: " + className + "." + methodName);
-
+                XposedEntry.logVerbose("Hooked " + type + " checker: " + className + "." + ref.methodName);
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook " + type + " checker: " + e.getMessage());
             }
@@ -127,11 +111,12 @@ public class DynamicDebugDetectionHook {
     }
 
     private static boolean isSuspiciousString(String str) {
-        if (str == null || str.isEmpty()) return false;
-        String lower = str.toLowerCase(Locale.ROOT);
-
-        return lower.contains("debug") || lower.contains("tracer")
-            || lower.contains("goldfish") || lower.contains("qemu")
-            || lower.contains("emulator") || lower.contains("genymotion");
+        if (str == null || str.length() < 4) return false;
+        return HookUtils.containsIgnoreCase(str, "debug")
+            || HookUtils.containsIgnoreCase(str, "tracer")
+            || HookUtils.containsIgnoreCase(str, "goldfish")
+            || HookUtils.containsIgnoreCase(str, "qemu")
+            || HookUtils.containsIgnoreCase(str, "emulator")
+            || HookUtils.containsIgnoreCase(str, "genymotion");
     }
 }

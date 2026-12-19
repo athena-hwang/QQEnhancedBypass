@@ -1,13 +1,12 @@
 package io.github.xalsace.qqbypass.hooks;
 
-import org.luckypray.dexkit.result.MethodData;
-
 import java.lang.reflect.Member;
 import java.util.List;
 
 import io.github.xalsace.qqbypass.XposedEntry;
 import io.github.xalsace.qqbypass.config.HookConfig;
 import io.github.xalsace.qqbypass.detector.DexKitDetector;
+import io.github.xalsace.qqbypass.detector.DexMethodRef;
 import io.github.xalsace.qqbypass.utils.HookUtils;
 
 /**
@@ -53,34 +52,29 @@ public class DynamicRuntimeMonitorHook {
     }
 
     private static void hookRuntimeExecCallers() {
-        List<MethodData> execCallers = DexKitDetector.findRuntimeExecCallers();
+        List<DexMethodRef> execCallers = DexKitDetector.getMethodRefs(DexKitDetector.KEY_RUNTIME_EXEC);
         if (execCallers.isEmpty()) {
-            XposedEntry.log("DynamicRuntime: No Runtime.exec callers found by DexKit");
+            XposedEntry.logVerbose("DynamicRuntime: No Runtime.exec callers found");
             return;
         }
 
-        XposedEntry.log("DynamicRuntime: Hooking " + execCallers.size() + " Runtime.exec callers");
+        XposedEntry.logVerbose("DynamicRuntime: Hooking " + execCallers.size() + " Runtime.exec callers");
+        ClassLoader cl = HookConfig.getClassLoader();
 
-        for (MethodData methodData : execCallers) {
+        for (DexMethodRef ref : execCallers) {
             try {
-                String className = methodData.getClassName();
-                String methodName = methodData.getMethodName();
+                Member method = ref.resolve(cl);
+                if (method == null) continue;
 
-                // Resolve the exact method (correct overload) from the full DEX descriptor
-                Member method;
-                try {
-                    method = methodData.getMethodInstance(HookConfig.getClassLoader());
-                } catch (Throwable t) {
-                    continue;
-                }
-
+                final String className = ref.className;
                 HookUtils.hookMember(method, chain -> {
-                    logCommandArgs("Runtime.exec caller: " + className, chain.getArgs());
+                    if (HookConfig.VERBOSE_LOGGING) {
+                        logCommandArgs("Runtime.exec caller: " + className, chain.getArgs());
+                    }
                     return chain.proceed();
                 });
 
-                XposedEntry.logVerbose("Hooked Runtime.exec caller: " + className + "." + methodName);
-
+                XposedEntry.logVerbose("Hooked Runtime.exec caller: " + className + "." + ref.methodName);
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook Runtime.exec caller: " + e.getMessage());
             }
@@ -88,33 +82,29 @@ public class DynamicRuntimeMonitorHook {
     }
 
     private static void hookProcessBuilderCallers() {
-        List<MethodData> pbCallers = DexKitDetector.findProcessBuilderCallers();
+        List<DexMethodRef> pbCallers = DexKitDetector.getMethodRefs(DexKitDetector.KEY_PROCESS_BUILDER);
         if (pbCallers.isEmpty()) {
-            XposedEntry.log("DynamicRuntime: No ProcessBuilder callers found by DexKit");
+            XposedEntry.logVerbose("DynamicRuntime: No ProcessBuilder callers found");
             return;
         }
 
-        XposedEntry.log("DynamicRuntime: Hooking " + pbCallers.size() + " ProcessBuilder callers");
+        XposedEntry.logVerbose("DynamicRuntime: Hooking " + pbCallers.size() + " ProcessBuilder callers");
+        ClassLoader cl = HookConfig.getClassLoader();
 
-        for (MethodData methodData : pbCallers) {
+        for (DexMethodRef ref : pbCallers) {
             try {
-                String className = methodData.getClassName();
-                String methodName = methodData.getMethodName();
+                Member method = ref.resolve(cl);
+                if (method == null) continue;
 
-                Member method;
-                try {
-                    method = methodData.getMethodInstance(HookConfig.getClassLoader());
-                } catch (Throwable t) {
-                    continue;
-                }
-
+                final String className = ref.className;
                 HookUtils.hookMember(method, chain -> {
-                    logCommandArgs("ProcessBuilder caller: " + className, chain.getArgs());
+                    if (HookConfig.VERBOSE_LOGGING) {
+                        logCommandArgs("ProcessBuilder caller: " + className, chain.getArgs());
+                    }
                     return chain.proceed();
                 });
 
-                XposedEntry.logVerbose("Hooked ProcessBuilder caller: " + className + "." + methodName);
-
+                XposedEntry.logVerbose("Hooked ProcessBuilder caller: " + className + "." + ref.methodName);
             } catch (Exception e) {
                 XposedEntry.log("Failed to hook ProcessBuilder caller: " + e.getMessage());
             }

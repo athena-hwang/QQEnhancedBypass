@@ -88,6 +88,11 @@ public class UnifiedHookCoordinator {
      * resolves it by name.
      */
     public static void onNativeDetection(String event, String data) {
+        if ("native_ready".equals(event)) {
+            XposedEntry.log("=== Final Protection Level: " + (data != null ? data : getProtectionLevel()) + " ===");
+            XposedEntry.logVerbose("Native hook statistics:\n" + NativeBypass.getHookStatistics());
+            return;
+        }
         int n = nativeEventCount.incrementAndGet();
         XposedEntry.logVerbose("[Native->Java #" + n + "] " + event + ": " + data);
     }
@@ -116,37 +121,16 @@ public class UnifiedHookCoordinator {
     }
 
     /**
-     * Asynchronously wait for the Native layer to finish installing, then report
-     * the final protection level and native hook statistics.
+     * Report protection level without spawning any background polling thread.
+     * When the native layer finishes installing, it pushes a {@code native_ready}
+     * event into {@link #onNativeDetection(String, String)} (zero extra threads).
      */
     public static void reportFinalProtectionLevelAsync() {
         if (!nativeLayerAvailable) {
             XposedEntry.log("=== Final Protection Level: " + getProtectionLevel() + " ===");
-            return;
+        } else if (NativeBypass.isHooksInstalled()) {
+            XposedEntry.log("=== Final Protection Level: Full (80%) ===");
+            XposedEntry.logVerbose("Native hook statistics:\n" + NativeBypass.getHookStatistics());
         }
-
-        new Thread(() -> {
-            final int maxWaitMs = 10000;
-            final int intervalMs = 300;
-            int waited = 0;
-
-            while (waited < maxWaitMs) {
-                if (NativeBypass.isHooksInstalled()) {
-                    XposedEntry.log("=== Final Protection Level: Full (80%) ===");
-                    XposedEntry.log("Native hook statistics:\n" + NativeBypass.getHookStatistics());
-                    return;
-                }
-                try {
-                    Thread.sleep(intervalMs);
-                    waited += intervalMs;
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    return;
-                }
-            }
-
-            XposedEntry.log("=== Final Protection Level: " + getProtectionLevel()
-                    + " (native install timed out) ===");
-        }, "QQBypass-StatusReporter").start();
     }
 }

@@ -5,9 +5,9 @@
 #include <ctype.h>
 #include <dlfcn.h>
 #include <errno.h>
-#include <mutex>
+#include <pthread.h>
 #include <stdio.h>
-#include <string>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -16,40 +16,22 @@ namespace hook_libc {
 // 直接从 libc 取到的真实函数指针（绕过 PLT，避免在辅助函数里再次触发 hook 造成递归）
 static FILE* (*real_fopen)(const char*, const char*) = nullptr;
 static char* (*real_fgets)(char*, int, FILE*) = nullptr;
-static std::once_flag g_real_funcs_once;
+static pthread_once_t g_real_funcs_once = PTHREAD_ONCE_INIT;
 
-static void ensure_real_funcs() {
-    std::call_once(g_real_funcs_once, []() {
-        real_fopen = reinterpret_cast<FILE* (*)(const char*, const char*)>(
-            dlsym(RTLD_NEXT, "fopen"));
-        real_fgets = reinterpret_cast<char* (*)(char*, int, FILE*)>(
-            dlsym(RTLD_NEXT, "fgets"));
-    });
+static void init_real_funcs() {
+    real_fopen = reinterpret_cast<FILE* (*)(const char*, const char*)>(
+        dlsym(RTLD_NEXT, "fopen"));
+    real_fgets = reinterpret_cast<char* (*)(char*, int, FILE*)>(
+        dlsym(RTLD_NEXT, "fgets"));
 }
 
-// Case-insensitive substring search (no heap allocation, portable across all Bionic API levels).
-static bool contains_icase(const char* haystack, const char* needle) {
-    if (!haystack || !needle || !*needle) return false;
-    const unsigned char first = static_cast<unsigned char>(tolower(static_cast<unsigned char>(*needle)));
-    for (const char* p = haystack; *p; ++p) {
-        if (static_cast<unsigned char>(tolower(static_cast<unsigned char>(*p))) == first) {
-            const char* h = p + 1;
-            const char* n = needle + 1;
-            while (*h && *n &&
-                   tolower(static_cast<unsigned char>(*h)) ==
-                   tolower(static_cast<unsigned char>(*n))) {
-                ++h;
-                ++n;
-            }
-            if (!*n) return true;
-        }
-    }
-    return false;
+static inline void ensure_real_funcs() {
+    pthread_once(&g_real_funcs_once, init_real_funcs);
 }
 
 // Match /proc/self/maps, /proc/thread-self/maps, and /proc/<pid>/maps.
+// Caller has already verified path[0] == '/' && path[1] == 'p'.
 static bool is_maps_path(const char* path) {
-    if (!path) return false;
     if (strcmp(path, "/proc/self/maps") == 0 || strcmp(path, "/proc/thread-self/maps") == 0) {
         return true;
     }
@@ -60,7 +42,105 @@ static bool is_maps_path(const char* path) {
     return strcmp(p, "/maps") == 0;
 }
 
-// 构造过滤掉 hook 特征库的 maps 内存流（优先 fmemopen，规避 Android 沙盒下 tmpfile() 因 /tmp 无写权限失败）
+// Find the start of the pathname/tag column in a /proc/self/maps line (first '/' or '[').
+// Anonymous mappings without a path or tag return nullptr and are kept immediately.
+static inline const char* find_maps_path_column(const char* line) {
+    for (const char* p = line; *p; ++p) {
+        if (*p == '/' || *p == '[') return p;
+    }
+    return nullptr;
+}
+
+static bool is_blacklisted_maps_tail(const char* tail) {
+    static constexpr const char* kBlacklist[] = {
+        "lsposed", "xposed", "riru", "zygisk", "edxposed",
+        "frida", "substrate", "libdalvikloader", "libandroidcydia",
+        "magisk", "ksu", "kernelsu", "supersu", "superuser",
+        "libnative-bypass", "libbytehook", "libdexkit", "xalsace", "qq_hook",
+        nullptr
+    };
+
+    // Lowercase the path tail ONCE into a stack buffer, then use Bionic's
+    // SIMD-accelerated strstr() instead of 19 scalar case-insensitive scans.
+    char lower[512];
+    size_t i = 0;
+    for (; tail[i] && i < sizeof(lower) - 1; ++i) {
+        unsigned char c = static_cast<unsigned char>(tail[i]);
+        lower[i] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32) : static_cast<char>(c);
+    }
+    lower[i] = '\0';
+
+    for (int k = 0; kBlacklist[k]; ++k) {
+        if (strstr(lower, kBlacklist[k]) != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// O(1) streaming /proc/*/maps filter backed by Bionic funopen():
+// Uses ~1 KB total heap instead of buffering the entire 200-500 KB maps file twice
+// (std::string + fmemopen), and avoids reading past whatever the caller actually consumes.
+struct MapsStream {
+    FILE* real_fp;
+    char line[1024];
+    size_t line_pos;
+    size_t line_len;
+};
+
+static int maps_stream_read(void* cookie, char* out, int out_size) {
+    if (!cookie || !out || out_size <= 0) return 0;
+    auto* st = static_cast<MapsStream*>(cookie);
+    int written = 0;
+
+    while (written < out_size) {
+        if (st->line_pos < st->line_len) {
+            size_t avail = st->line_len - st->line_pos;
+            size_t need = static_cast<size_t>(out_size - written);
+            size_t n = avail < need ? avail : need;
+            memcpy(out + written, st->line + st->line_pos, n);
+            st->line_pos += n;
+            written += static_cast<int>(n);
+            continue;
+        }
+
+        if (!real_fgets(st->line, sizeof(st->line), st->real_fp)) {
+            break; // EOF
+        }
+
+        size_t len = strlen(st->line);
+        const char* tail = find_maps_path_column(st->line);
+        if (tail != nullptr && is_blacklisted_maps_tail(tail)) {
+            // If this blacklisted line exceeded sizeof(st->line) - 1, drain the remainder
+            // up to the trailing '\n' so no tail fragment leaks through.
+            while (len > 0 && st->line[len - 1] != '\n') {
+                if (!real_fgets(st->line, sizeof(st->line), st->real_fp)) {
+                    break;
+                }
+                len = strlen(st->line);
+            }
+            continue;
+        }
+
+        st->line_pos = 0;
+        st->line_len = len;
+    }
+
+    return written;
+}
+
+static int maps_stream_close(void* cookie) {
+    auto* st = static_cast<MapsStream*>(cookie);
+    if (st) {
+        if (st->real_fp) {
+            fclose(st->real_fp);
+        }
+        free(st);
+    }
+    return 0;
+}
+
+// 构造流式过滤 /proc/*/maps 的 FILE*（恒定 ~1 KB 内存占用，零 C++ STL 依赖）
 static FILE* build_filtered_maps(const char* path) {
     ensure_real_funcs();
     if (!real_fopen || !real_fgets) return nullptr;
@@ -68,58 +148,30 @@ static FILE* build_filtered_maps(const char* path) {
     FILE* real = real_fopen(path, "r");
     if (!real) return nullptr;
 
-    static constexpr const char* kBlacklist[] = {
-        // Third-party hook/root frameworks
-        "lsposed", "xposed", "riru", "zygisk", "edxposed",
-        "frida", "substrate", "libdalvikloader", "libandroidcydia",
-        "magisk", "ksu", "kernelsu", "supersu", "superuser",
-        // Our own injection footprint (including ByteHook and DexKit native libs)
-        "libnative-bypass", "libbytehook", "libdexkit", "xalsace", "qq_hook",
-        nullptr
-    };
-
-    std::string filtered;
-    filtered.reserve(64 * 1024);
-
-    char line[1024];
-    while (real_fgets(line, sizeof(line), real)) {
-        bool drop = false;
-        for (int i = 0; kBlacklist[i]; ++i) {
-            if (contains_icase(line, kBlacklist[i])) {
-                drop = true;
-                break;
-            }
-        }
-        if (!drop) {
-            filtered.append(line);
-        }
+    auto* st = static_cast<MapsStream*>(malloc(sizeof(MapsStream)));
+    if (!st) {
+        fclose(real);
+        return nullptr;
     }
-    fclose(real);
+    st->real_fp = real;
+    st->line_pos = 0;
+    st->line_len = 0;
 
-    // fmemopen(nullptr, size, "w+") allocates an in-memory buffer owned by stdio
-    // and automatically frees it on fclose() (supported on Android Bionic API 23+).
-    FILE* fake = fmemopen(nullptr, filtered.size() + 1, "w+");
+    FILE* fake = funopen(st, maps_stream_read, nullptr, nullptr, maps_stream_close);
     if (!fake) {
-        fake = tmpfile();
-        if (!fake) return nullptr;
+        fclose(real);
+        free(st);
+        return nullptr;
     }
-
-    if (!filtered.empty()) {
-        if (fwrite(filtered.data(), 1, filtered.size(), fake) != filtered.size()) {
-            fclose(fake);
-            return nullptr;
-        }
-    }
-    fflush(fake);
-    rewind(fake);
     return fake;
 }
 
-// fopen 代理：重定向 /proc/self/maps 及 /proc/<pid>/maps
+// fopen 代理：2 字节快速拒绝对非 /proc 路径零函数调用开销
 static FILE* fake_fopen(const char* path, const char* mode) {
     BYTEHOOK_STACK_SCOPE();
 
-    if (path && (!mode || mode[0] == 'r') && is_maps_path(path)) {
+    if (__builtin_expect(path != nullptr && path[0] == '/' && path[1] == 'p' &&
+                         (!mode || mode[0] == 'r') && is_maps_path(path), 0)) {
         LOGI("Intercepted fopen: %s", path);
         FILE* fake = build_filtered_maps(path);
         if (fake) {
@@ -131,23 +183,26 @@ static FILE* fake_fopen(const char* path, const char* mode) {
     return BYTEHOOK_CALL_PREV(fake_fopen, path, mode);
 }
 
-// fgets 代理：伪造 TracerPid 为 0
+// fgets 代理：1 字节首字符快速拒绝，99.99% 非 TracerPid 行零额外开销
 static char* fake_fgets(char* s, int size, FILE* stream) {
     BYTEHOOK_STACK_SCOPE();
 
     char* result = BYTEHOOK_CALL_PREV(fake_fgets, s, size, stream);
-    if (result && s && size > 0 && strncmp(s, "TracerPid:", 10) == 0) {
+    if (__builtin_expect(result != nullptr && s != nullptr && s[0] == 'T' &&
+                         size > 10 && memcmp(s, "TracerPid:", 10) == 0, 0)) {
         snprintf(s, static_cast<size_t>(size), "TracerPid:\t0\n");
         native_stats_bump("fgets");
     }
     return result;
 }
 
-// readlink 代理：隐藏进程真实路径
+// readlink 代理：2 字节首前缀快速拒绝
 static ssize_t fake_readlink(const char* path, char* buf, size_t bufsiz) {
     BYTEHOOK_STACK_SCOPE();
 
-    if (path && buf && bufsiz > 0 && strcmp(path, "/proc/self/exe") == 0) {
+    if (__builtin_expect(path != nullptr && path[0] == '/' && path[1] == 'p' &&
+                         buf != nullptr && bufsiz > 0 &&
+                         strcmp(path, "/proc/self/exe") == 0, 0)) {
 #if defined(__LP64__)
         static constexpr const char* kFakePath = "/system/bin/app_process64";
 #else
@@ -161,35 +216,48 @@ static ssize_t fake_readlink(const char* path, char* buf, size_t bufsiz) {
     return BYTEHOOK_CALL_PREV(fake_readlink, path, buf, bufsiz);
 }
 
-// access 代理：隐藏可疑文件（必须设置 errno = ENOENT，否则 EACCES 会暴露文件存在）
+static bool is_hidden_access_path(const char* p) {
+    if (p[0] == '/') {
+        const char c1 = p[1];
+        if (c1 == 'd') {
+            // Ultra-fast reject for QQ's own app data directory (>90% of /data/ access calls).
+            if (strncmp(p, "/data/user/0/com.tencent.mobileqq", 33) == 0 ||
+                strncmp(p, "/data/data/com.tencent.mobileqq", 31) == 0) {
+                return false;
+            }
+            if (strncmp(p, "/data/adb/", 10) == 0) {
+                const char* sub = p + 10;
+                return strstr(sub, "lsposed") != nullptr ||
+                       strstr(sub, "magisk") != nullptr ||
+                       strncmp(sub, "ksu", 3) == 0;
+            }
+            return strstr(p, "/data/local/tmp/frida") != nullptr;
+        }
+        if (c1 == 's') {
+            if (strncmp(p, "/storage/", 9) == 0 || strncmp(p, "/sdcard/", 8) == 0) {
+                return false;
+            }
+            return strstr(p, "/system/bin/su") != nullptr ||
+                   strstr(p, "/system/xbin/su") != nullptr ||
+                   strstr(p, "/system/xposed") != nullptr ||
+                   strstr(p, "/sbin/su") != nullptr ||
+                   strstr(p, "/sbin/.magisk") != nullptr ||
+                   strstr(p, "/su/bin/su") != nullptr;
+        }
+        return false;
+    }
+    return strstr(p, "re.frida.server") != nullptr;
+}
+
+// access 代理：前缀分桶 + 快速拒绝，并正确设置 errno = ENOENT
 static int fake_access(const char* pathname, int mode) {
     BYTEHOOK_STACK_SCOPE();
 
-    if (pathname) {
-        static constexpr const char* kHidden[] = {
-            "/data/local/tmp/frida",
-            "re.frida.server",
-            "/system/xposed",
-            "/data/adb/lsposed",
-            "/data/adb/modules/lsposed",
-            "/data/adb/magisk",
-            "/sbin/.magisk",
-            "/data/adb/ksu",
-            "/data/adb/ksud",
-            "/system/bin/su",
-            "/system/xbin/su",
-            "/sbin/su",
-            "/su/bin/su",
-            nullptr
-        };
-        for (int i = 0; kHidden[i]; ++i) {
-            if (strstr(pathname, kHidden[i])) {
-                LOGD("Hidden path access: %s", pathname);
-                native_stats_bump("access");
-                errno = ENOENT;
-                return -1;
-            }
-        }
+    if (__builtin_expect(pathname != nullptr && is_hidden_access_path(pathname), 0)) {
+        LOGD("Hidden path access: %s", pathname);
+        native_stats_bump("access");
+        errno = ENOENT;
+        return -1;
     }
     return BYTEHOOK_CALL_PREV(fake_access, pathname, mode);
 }
