@@ -19,7 +19,8 @@ enable.runtimebypass=true
 enable.qq950patch=true
 enable.qq950riskblock=true
 enable.dynamichooks=true
-enable.msfsignaturehooks=true
+# 实验性 libMSF 16 字节 memcmp 签名伪装（真机 arm64 上会误伤正常 16 字节比对，默认关闭）
+enable.msfsignaturehooks=false
 enable.nativecallbacks=true
 
 # ---- 日志 ----

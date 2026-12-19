@@ -48,7 +48,7 @@ static jmethodID g_onNativeDetection_mid = nullptr;
 static std::atomic<bool> g_callbacks_enabled{false};
 
 // ---- Feature flags (set from Java before install thread starts) ----
-static std::atomic<bool> g_signature_hooks_enabled{true};
+static std::atomic<bool> g_signature_hooks_enabled{false};
 
 // ---- Shared interception counters (lock-free atomics bumped by hook modules) ----
 static std::atomic<int> g_fopen_intercepts{0};
@@ -111,7 +111,7 @@ static void* install_hooks_thread(void* arg) {
     }
 
     g_hooks_installed.store(true, std::memory_order_release);
-    LOGI("=== All Native Hooks Installed Successfully (Protection Level: Full 80%) ===");
+    LOGI("=== All Native Hooks Installed Successfully (Protection Level: Full 80%%) ===");
 
     pthread_mutex_unlock(&g_init_mutex);
 

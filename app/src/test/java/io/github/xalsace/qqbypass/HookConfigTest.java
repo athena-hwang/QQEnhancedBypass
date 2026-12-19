@@ -136,4 +136,18 @@ public class HookConfigTest {
             HookConfig.ENABLE_NATIVE_HOOKS = origNative;
         }
     }
+
+    @Test
+    public void msfSignatureHooksDefaultOffAndToggleable() {
+        boolean origMsf = HookConfig.ENABLE_MSF_SIGNATURE_HOOKS;
+        try {
+            assertFalse(HookConfig.ENABLE_MSF_SIGNATURE_HOOKS);
+            assertTrue(HookConfig.applyProperty("enable.msfsignaturehooks", "true"));
+            assertTrue(HookConfig.ENABLE_MSF_SIGNATURE_HOOKS);
+            assertTrue(HookConfig.applyProperty("enable.msfsignaturehooks", "false"));
+            assertFalse(HookConfig.ENABLE_MSF_SIGNATURE_HOOKS);
+        } finally {
+            HookConfig.ENABLE_MSF_SIGNATURE_HOOKS = origMsf;
+        }
+    }
 }

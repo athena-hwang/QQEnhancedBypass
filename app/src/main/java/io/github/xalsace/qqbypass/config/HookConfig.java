@@ -49,7 +49,11 @@ public class HookConfig {
     public static volatile boolean ENABLE_QQ950_PATCH = true;         // QQ 9.3.50 detection-point completion
     public static volatile boolean ENABLE_QQ950_RISK_BLOCK = true;    // Tier 2: object-return risk blocks (NPE-caveat; disable if NPE appears)
     public static volatile boolean ENABLE_DYNAMIC_HOOKS = true;       // DexKit dynamic detection layer (main process)
-    public static volatile boolean ENABLE_MSF_SIGNATURE_HOOKS = true; // Native signature-bypass experiment (16-byte compare spoof)
+    // Experimental native 16-byte memcmp spoof inside libMSFKernel/libmsfbootV2.
+    // Default OFF: on arm64 devices libMSFKernel calls memcmp(..., 16) hundreds of
+    // times per minute for legitimate keys/UUIDs/IPv6 comparisons. Opt in via
+    // enable.msfsignaturehooks=true in qqbypass.conf only when testing signature bypass.
+    public static volatile boolean ENABLE_MSF_SIGNATURE_HOOKS = false;
     public static volatile boolean ENABLE_NATIVE_CALLBACKS = true;    // Native -> Java event channel
 
     // Verbose logging

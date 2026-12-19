@@ -114,7 +114,7 @@ public class NativeBypass {
     /**
      * Toggle the experimental libMSF signature-bypass hooks. Must be called
      * BEFORE initNativeHooks(); the flag is latched by the native install
-     * thread. Default when never called: enabled.
+     * thread. Default when never called: disabled.
      */
     public static void setSignatureHookEnabled(boolean enabled) {
         if (!libraryLoaded) return;
