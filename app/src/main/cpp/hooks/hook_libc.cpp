@@ -4,6 +4,7 @@
 #include <bytehook.h>
 #include <stdio.h>
 #include <string.h>
+#include <string>
 #include <unistd.h>
 #include <dlfcn.h>
 
@@ -30,12 +31,6 @@ static FILE* build_filtered_maps() {
     FILE* real = real_fopen("/proc/self/maps", "r");
     if (!real) return nullptr;
 
-    FILE* fake = tmpfile();
-    if (!fake) {
-        fclose(real);
-        return nullptr;
-    }
-
     char line[512];
     const char* blacklist[] = {
         // Third-party hook/root frameworks
@@ -48,14 +43,25 @@ static FILE* build_filtered_maps() {
         nullptr
     };
 
+    // Collect the kept lines in memory. tmpfile() used to back this, but it
+    // writes under /data/local/tmp (shell-owned, not writable by an app uid),
+    // so it returned null and the whole filter silently fell through to the
+    // real maps. open an anonymous in-memory stream instead.
+    std::string kept;
     while (real_fgets(line, sizeof(line), real)) {
         bool filter = false;
         for (int i = 0; blacklist[i]; i++) {
             if (strstr(line, blacklist[i])) { filter = true; break; }
         }
-        if (!filter) fputs(line, fake);
+        if (!filter) kept.append(line);
     }
     fclose(real);
+
+    // fmemopen(NULL, ...) owns its buffer and frees it on fclose (the caller's),
+    // so no leak. Size +1 leaves room if the content has no trailing newline.
+    FILE* fake = fmemopen(nullptr, kept.size() + 1, "w+");
+    if (!fake) return nullptr;
+    if (!kept.empty()) fwrite(kept.data(), 1, kept.size(), fake);
     rewind(fake);
     return fake;
 }

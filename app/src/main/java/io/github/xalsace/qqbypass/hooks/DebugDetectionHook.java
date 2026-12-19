@@ -24,7 +24,6 @@ public class DebugDetectionHook {
         hookDebugProperties();
         hookApplicationInfo();
         hookEmulatorDetection();
-        hookTuringDebugChecks();
     }
 
     private static void hookDebuggerConnected() {
@@ -121,10 +120,5 @@ public class DebugDetectionHook {
             }
             return result;
         });
-    }
-
-    private static void hookTuringDebugChecks() {
-        // TuringFD checks are primarily in native code (libfekit.so, libturingxq.so)
-        // and are handled by the native bypass layer
     }
 }

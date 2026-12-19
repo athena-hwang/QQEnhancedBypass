@@ -124,9 +124,8 @@ public class DexKitDetector {
      * Target: methods checking ArtMethod structure modification
      */
     public static List<MethodData> findArtHookDetectors() {
-        if (detectionCache.containsKey("art_hook")) {
-            return detectionCache.get("art_hook");
-        }
+        List<MethodData> cached = detectionCache.get("art_hook");
+        if (cached != null) return cached;
 
         try {
             log("Searching for ArtMethod hook detectors...");
@@ -151,9 +150,8 @@ public class DexKitDetector {
      * Target: methods reading maps file to detect LSPosed/Magisk/Zygisk/our module
      */
     public static List<MethodData> findMapsReaders() {
-        if (detectionCache.containsKey("maps_reader")) {
-            return detectionCache.get("maps_reader");
-        }
+        List<MethodData> cached = detectionCache.get("maps_reader");
+        if (cached != null) return cached;
 
         try {
             log("Searching for /proc/self/maps readers...");
@@ -177,9 +175,8 @@ public class DexKitDetector {
      * Target: methods processing wtlogin error codes from server
      */
     public static List<MethodData> findWtloginErrorHandlers() {
-        if (detectionCache.containsKey("wtlogin_error")) {
-            return detectionCache.get("wtlogin_error");
-        }
+        List<MethodData> cached = detectionCache.get("wtlogin_error");
+        if (cached != null) return cached;
 
         try {
             log("Searching for wtlogin error handlers...");
@@ -217,9 +214,8 @@ public class DexKitDetector {
      * Target: QSec's native hook detection framework
      */
     public static List<MethodData> findQSecHookDetectors() {
-        if (detectionCache.containsKey("qsec_hook")) {
-            return detectionCache.get("qsec_hook");
-        }
+        List<MethodData> cached = detectionCache.get("qsec_hook");
+        if (cached != null) return cached;
 
         try {
             log("Searching for QSec hook detectors...");
@@ -243,9 +239,8 @@ public class DexKitDetector {
      * Target: methods calling Runtime.exec() with su-related commands
      */
     public static List<MethodData> findRuntimeExecCallers() {
-        if (detectionCache.containsKey("runtime_exec")) {
-            return detectionCache.get("runtime_exec");
-        }
+        List<MethodData> cached = detectionCache.get("runtime_exec");
+        if (cached != null) return cached;
 
         try {
             log("Searching for Runtime.exec callers...");
@@ -274,9 +269,8 @@ public class DexKitDetector {
      * Find ProcessBuilder constructors/start callers (alternative to Runtime.exec)
      */
     public static List<MethodData> findProcessBuilderCallers() {
-        if (detectionCache.containsKey("process_builder")) {
-            return detectionCache.get("process_builder");
-        }
+        List<MethodData> cached = detectionCache.get("process_builder");
+        if (cached != null) return cached;
 
         try {
             log("Searching for ProcessBuilder callers...");
@@ -303,9 +297,8 @@ public class DexKitDetector {
      * Find File.exists callers checking su paths
      */
     public static List<MethodData> findSuPathCheckers() {
-        if (detectionCache.containsKey("su_path")) {
-            return detectionCache.get("su_path");
-        }
+        List<MethodData> cached = detectionCache.get("su_path");
+        if (cached != null) return cached;
 
         try {
             log("Searching for su path checkers...");
@@ -353,9 +346,8 @@ public class DexKitDetector {
      * Find PackageManager queries for Magisk/LSPosed packages
      */
     public static List<MethodData> findSuspiciousPackageQueries() {
-        if (detectionCache.containsKey("package_query")) {
-            return detectionCache.get("package_query");
-        }
+        List<MethodData> cached = detectionCache.get("package_query");
+        if (cached != null) return cached;
 
         try {
             log("Searching for suspicious package queries...");

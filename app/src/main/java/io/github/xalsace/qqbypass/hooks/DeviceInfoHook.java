@@ -107,7 +107,10 @@ public class DeviceInfoHook {
     }
 
     private static void hookAndroidId() {
-        HookUtils.hookAllMethods("android.provider.Settings.Secure", "getString", chain -> {
+        // Nested class: the binary name uses '$' (Settings$Secure). The dotted
+        // form "android.provider.Settings.Secure" throws ClassNotFoundException in
+        // Class.forName, so the whole android_id spoof silently never installed.
+        HookUtils.hookAllMethods("android.provider.Settings$Secure", "getString", chain -> {
             Object result = chain.proceed();
             List<Object> args = chain.getArgs();
             if (args.size() >= 2 && "android_id".equals(args.get(1)) && cachedAndroidId != null) {

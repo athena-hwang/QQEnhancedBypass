@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <string.h>
 #include <stdio.h>
+#include <atomic>
 #include <bytehook.h>
 #include "utils/log.h"
 #include "utils/stats.h"
@@ -35,7 +36,9 @@
  *   UnifiedHookCoordinator.onNativeDetection and hook threads report events.
  */
 
-static bool g_hooks_installed = false;
+// Read from several threads (JNI callers) while the install thread flips it,
+// so keep it atomic rather than a plain bool read outside the mutex.
+static std::atomic<bool> g_hooks_installed{false};
 static pthread_mutex_t g_init_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 // ---- Java <-> Native callback channel (Native -> Java) ----
@@ -48,11 +51,12 @@ static volatile bool g_callbacks_enabled = false;
 static volatile bool g_signature_hooks_enabled = true;
 
 // ---- Shared interception counters (bumped by hook_libc / hook_libmsf) ----
-static int g_fopen_intercepts = 0;
-static int g_fgets_intercepts = 0;
-static int g_system_blocks = 0;
-static int g_access_blocks = 0;
-static int g_signature_spoofs = 0;
+// Bumped from hook threads and read from a JNI thread, so use atomics.
+static std::atomic<int> g_fopen_intercepts{0};
+static std::atomic<int> g_fgets_intercepts{0};
+static std::atomic<int> g_system_blocks{0};
+static std::atomic<int> g_access_blocks{0};
+static std::atomic<int> g_signature_spoofs{0};
 
 /**
  * Install all hooks in a background thread
@@ -210,20 +214,23 @@ extern "C" JNIEXPORT void JNICALL
 Java_io_github_xalsace_qqbypass_NativeBypass_notifyDetectionNative(
     JNIEnv* env, jclass clazz, jstring event, jstring data) {
 
-    const char* event_str = env->GetStringUTFChars(event, nullptr);
-    const char* data_str = env->GetStringUTFChars(data, nullptr);
+    const char* event_str = event ? env->GetStringUTFChars(event, nullptr) : nullptr;
+    const char* data_str = data ? env->GetStringUTFChars(data, nullptr) : nullptr;
 
-    LOGI("[Java->Native] Detection event: %s, data: %s", event_str, data_str);
+    // GetStringUTFChars can return null on OOM; guard before any strcmp/printf.
+    if (event_str) {
+        LOGI("[Java->Native] Detection event: %s, data: %s",
+             event_str, data_str ? data_str : "(null)");
 
-    // Handle different events
-    if (strcmp(event_str, "file_blocked") == 0) {
-        LOGD("Java layer blocked file access: %s", data_str);
-    } else if (strcmp(event_str, "package_hidden") == 0) {
-        LOGD("Java layer hid package: %s", data_str);
+        if (strcmp(event_str, "file_blocked") == 0) {
+            LOGD("Java layer blocked file access: %s", data_str ? data_str : "(null)");
+        } else if (strcmp(event_str, "package_hidden") == 0) {
+            LOGD("Java layer hid package: %s", data_str ? data_str : "(null)");
+        }
     }
 
-    env->ReleaseStringUTFChars(event, event_str);
-    env->ReleaseStringUTFChars(data, data_str);
+    if (event_str) env->ReleaseStringUTFChars(event, event_str);
+    if (data_str) env->ReleaseStringUTFChars(data, data_str);
 }
 
 /**
@@ -268,11 +275,11 @@ Java_io_github_xalsace_qqbypass_NativeBypass_getHookStatisticsNative(
         "- Protection Level: %s",
         g_hooks_installed ? "Yes" : "No",
         g_callbacks_enabled ? "registered" : "not registered",
-        g_fopen_intercepts,
-        g_fgets_intercepts,
-        g_access_blocks,
-        g_signature_spoofs,
-        g_system_blocks,
+        g_fopen_intercepts.load(),
+        g_fgets_intercepts.load(),
+        g_access_blocks.load(),
+        g_signature_spoofs.load(),
+        g_system_blocks.load(),
         g_hooks_installed ? "Full (80%)" : "Partial (30%)");
 
     return env->NewStringUTF(stats);
@@ -334,9 +341,14 @@ void native_notify_java(const char* event, const char* data) {
 }
 
 /**
- * JNI_OnLoad - called when library is loaded
+ * JNI_OnLoad - called when library is loaded.
+ *
+ * MUST have C linkage: the runtime resolves it by the exact symbol name
+ * "JNI_OnLoad" via dlsym. Compiled as C++ without extern "C" the symbol is
+ * name-mangled, so the runtime never finds it, g_javaVm is never cached, and
+ * the whole Native -> Java callback channel silently dies.
  */
-JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
+extern "C" JNIEXPORT jint JNI_OnLoad(JavaVM* vm, void* reserved) {
     LOGI("=== Native Bypass Library Loaded ===");
 
     // Cache the JVM so native hook threads can call back into Java later.

@@ -23,6 +23,7 @@ static void* hooked_dlopen(const char* filename, int flag) {
             return nullptr;
         }
     }
+    if (!original_dlopen) return nullptr;
     return original_dlopen(filename, flag);
 }
 
@@ -40,6 +41,7 @@ static void* hooked_dlsym(void* handle, const char* symbol) {
             return nullptr;
         }
     }
+    if (!original_dlsym) return nullptr;
     return original_dlsym(handle, symbol);
 }
 
@@ -47,6 +49,7 @@ static void* hooked_dlsym(void* handle, const char* symbol) {
  * Hook dladdr - 防止地址反查检测 hook 框架
  */
 static int hooked_dladdr(const void* addr, Dl_info* info) {
+    if (!original_dladdr) return 0;
     int ret = original_dladdr(addr, info);
 
     if (ret != 0 && info && info->dli_fname) {
